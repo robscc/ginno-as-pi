@@ -203,3 +203,22 @@ class ContractTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+def test_workdir_pi_skills_dir_collected(tmp_path, monkeypatch):
+    """SF daemon 把工作区技能写进 cwd/.pi/skills/，shim 必须接管该目录。"""
+    import subprocess, sys, os
+    skills = tmp_path / ".pi" / "skills" / "demo"
+    skills.mkdir(parents=True)
+    (skills / "SKILL.md").write_text("---\nname: demo\ndescription: d\n---\nbody\n")
+    code = "import sys;sys.path.insert(0,'/Users/songchenshuan/workspace/lab/ginno-as-pi')\nimport ginno_pi_shim" 
+    r = subprocess.run(
+        ["/Users/songchenshuan/workspace/lab/ginno/packages/runtime/.venv/bin/python", "-c",
+         "import os;os.chdir(%r);import runpy;runpy.run_path('/Users/songchenshuan/workspace/lab/ginno-as-pi/ginno-pi', run_name='not_main')" % str(tmp_path)],
+        capture_output=True, text=True)
+    # 直接以函数级断言：chdir 后调用 collect_skill_dirs
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("gp", "/Users/songchenshuan/workspace/lab/ginno-as-pi/ginno-pi")
+    gp = importlib.util.module_from_spec(spec); spec.loader.exec_module(gp)
+    monkeypatch.chdir(tmp_path)
+    assert any(x == str(skills.parent) for x in gp.collect_skill_dirs([]))

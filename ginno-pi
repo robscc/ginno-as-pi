@@ -60,6 +60,9 @@ def collect_skill_dirs(extra_paths: list[str]) -> list[str]:
             roots.append(str(root))
 
     add(PI_HOME / "skills", False)
+    # SF 版 daemon 把工作区技能写进任务 workdir 的 .pi/skills/（不传 --skill），
+    # 会话必须一并接管该目录。
+    add(Path.cwd() / ".pi" / "skills", False)
     for raw in extra_paths:
         add(Path(raw), True)
     if len(roots) > 20:
