@@ -1,0 +1,398 @@
+#!/Users/songchenshuan/workspace/lab/ginno/packages/runtime/.venv/bin/python
+"""ginno-pi — 把 Ginno 伪装成 pi coding agent 供 Multica 驱动。
+
+Multica daemon 通过 pi 协议契约调用本地 CLI:
+  argv:  ginno-pi -p --mode json [--session P] [--model M] [--thinking L]
+         [--skill PATH]... [--extension PATH] [ignored...]
+  stdin: json 模式=整段 prompt 文本(读到 EOF); rpc 模式=JSONL 命令(prompt/steer)
+  stdout: 每行一个 JSON 事件(session/agent_start/turn_start/message_update/
+         tool_execution_start/end/turn_end/agent_end/agent_settled/error)
+  --session: 追加同一事件流(JSONL v3 兼容格式)
+
+~/.pi 接管:
+  - ~/.pi/agent/skills/*/SKILL.md        → 注入 Ginno prompt(preamble)
+  - multica --extension 临时 JS           → 正则抠 registerMcpServer(...) 条目
+  - ~/.pi/agent/mcp.json(如有)            → 同上
+    MCP server → 合并进 Ginno GET/PUT /api/mcp(read-merge-write, 不丢已有配置)
+  - ~/.pi/agent/settings.json defaultModel → 作为 Ginno 会话模型偏好提示
+
+环境变量: GINNO_PI_URL(默认 http://127.0.0.1:8787)
+退出码: 0=正常; 2=Ginno 不可达/协议错
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import re
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+BASE = os.environ.get("GINNO_PI_URL", "http://127.0.0.1:8787")
+WS_BASE = BASE.replace("http", "ws", 1)
+PI_HOME = Path.home() / ".pi" / "agent"
+VERSION = "1.0.2-ginno"  # semver ≥ pi 0.99.0, 免 MCP 能力门拦截
+
+_now = lambda: int(time.time() * 1000)
+
+
+def log(*a):
+    print(*a, file=sys.stderr, flush=True)
+
+
+# ---------- ~/.pi 接管 ----------
+
+def load_pi_skills(extra_paths: list[str]) -> list[tuple[str, str]]:
+    """收集 (name, body)：--skill 显式路径 + ~/.pi/agent/skills 原生发现。"""
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+
+    def add(p: Path):
+        try:
+            s = p.read_text(encoding="utf-8")
+        except OSError:
+            return
+        if p in seen:
+            return
+        seen.add(p)
+        m = re.search(r"^name:\s*(\S+)", s, re.M)
+        out.append((m.group(1) if m else p.parent.name, s))
+
+    for x in extra_paths:
+        p = Path(x) / "SKILL.md" if Path(x).is_dir() else Path(x)
+        if p.exists():
+            add(p)
+    native = PI_HOME / "skills"
+    if native.is_dir():
+        for d in sorted(native.iterdir()):
+            if d.is_dir() and (d / "SKILL.md").exists():
+                add(d / "SKILL.md")
+    return out
+
+
+def extract_mcp_servers(extension_paths: list[str]) -> list[dict]:
+    """从 multica --extension JS / mcp.json 抠 MCP server 定义。"""
+    servers: dict[str, dict] = {}
+    mcpjson = PI_HOME / "mcp.json"
+    if mcpjson.exists():
+        try:
+            cfg = json.loads(mcpjson.read_text())
+            for k, v in (cfg.get("mcpServers") or cfg).items():
+                if isinstance(v, dict):
+                    servers[k] = v
+        except Exception:
+            pass
+    # multica 的 extension JS: registerMcpServer({name, url}) / ({name, command, args...})
+    for x in extension_paths:
+        try:
+            js = Path(x).read_text(encoding="utf-8")
+        except OSError:
+            continue
+        for m in re.finditer(r"registerMcpServer\((\{.*?\})\)", js, re.S):
+            raw = m.group(1)
+            try:
+                obj = json.loads(raw)
+            except json.JSONDecodeError:
+                # JS 对象(无引号 key/尾逗号) → 宽松抠字段
+                obj = {}
+                for km in re.finditer(r"(name|url|command|transport)\s*:\s*['\"]([^'\"]+)['\"]", raw):
+                    obj[km.group(1)] = km.group(2)
+                am = re.search(r"args\s*:\s*\[(.*?)\]", raw, re.S)
+                if am:
+                    obj["args"] = re.findall(r"['\"]([^'\"]*)['\"]", am.group(1))
+            name = obj.get("name")
+            if name:
+                servers[name] = obj
+    return list(servers.values())
+
+
+def merge_into_ginno_mcp(servers: list[dict]) -> None:
+    if not servers:
+        return
+    try:
+        cur = json.load(urllib.request.urlopen(f"{BASE}/api/mcp", timeout=5))
+    except Exception as e:
+        log(f"[ginno-pi] mcp config read failed: {e}")
+        return
+    merged = json.loads(json.dumps(cur))
+    have = merged.get("mcpServers") or {}
+    changed = False
+    for s in servers:
+        name = s.get("name") or f"pi-{len(have)}"
+        if url := s.get("url"):
+            entry = {"url": url}
+        elif cmd := s.get("command"):
+            entry = {"command": cmd, "args": s.get("args") or []}
+        else:
+            continue
+        if have.get(name) != entry:
+            have[name] = entry
+            changed = True
+    if changed:
+        merged["mcpServers"] = have
+        req = urllib.request.Request(
+            f"{BASE}/api/mcp", data=json.dumps(merged).encode(),
+            headers={"Content-Type": "application/json"}, method="PUT")
+        try:
+            urllib.request.urlopen(req, timeout=5)
+            log(f"[ginno-pi] merged {len(servers)} pi MCP server(s) into ginno")
+        except Exception as e:
+            log(f"[ginno-pi] mcp config write failed: {e}")
+
+
+def pi_default_model() -> str | None:
+    try:
+        s = json.loads((PI_HOME / "settings.json").read_text())
+        p, m = s.get("defaultProvider"), s.get("defaultModel")
+        if m:
+            return f"{p}/{m}" if p else m
+    except Exception:
+        pass
+    return None
+
+
+# ---------- 事件输出(stdout + session 文件) ----------
+
+class PiEmitter:
+    def __init__(self, session_path: str | None, session_id: str):
+        self.fh = None
+        if session_path:
+            p = Path(session_path)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            already = p.exists() and p.stat().st_size > 0
+            self.fh = p.open("a", encoding="utf-8")
+            if not already:
+                self.fh.write(json.dumps({"type": "session", "version": 3, "id": session_id,
+                                          "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime()),
+                                          "cwd": os.getcwd()}) + "\n")
+                self.fh.flush()
+        self.emit({"type": "session", "version": 3, "id": session_id,
+                   "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime()),
+                   "cwd": os.getcwd()})
+
+    def emit(self, evt: dict) -> None:
+        line = json.dumps(evt, ensure_ascii=False)
+        print(line, flush=True)
+        if self.fh:
+            self.fh.write(line + "\n")
+            self.fh.flush()
+
+    def close(self):
+        if self.fh:
+            self.fh.close()
+
+
+# ---------- Ginno 会话驱动 ----------
+
+def http_json(path: str, body: dict | None = None, method: str | None = None):
+    if body is None:
+        r = urllib.request.urlopen(f"{BASE}{path}", timeout=10)
+    else:
+        req = urllib.request.Request(
+            f"{BASE}{path}", data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json"}, method=method or "POST")
+        r = urllib.request.urlopen(req, timeout=15)
+    return json.loads(r.read())
+
+
+async def run_turn(prompt: str, emitter: PiEmitter, model_pref: str | None,
+                   auto_allow: bool) -> int:
+    import websockets
+
+    title = prompt.strip().splitlines()[0][:60] if prompt.strip() else "multica task"
+    sess = http_json("/api/sessions", {
+        "project_slug": "default", "workspace": "main",
+        "title": f"[multica] {title}",
+    })
+    if not sess.get("ok", sess.get("session_id")):
+        log(f"[ginno-pi] create session failed: {sess}")
+        emitter.emit({"type": "error", "message": f"ginno session error: {sess}"})
+        return 2
+    sid = sess.get("session_id") or sess.get("id")
+    turn_id = None
+
+    ws = await websockets.connect(f"{WS_BASE}/api/ws/sessions/{sid}", max_size=None)
+    emitter.emit({"type": "agent_start"})
+    emitter.emit({"type": "turn_start"})
+
+    await ws.send(json.dumps({"type": "invoke", "message": prompt, "turn_id": os.urandom(8).hex()}))
+
+    text_buf: list[str] = []
+    tool_names: dict[str, str] = {}   # id -> name
+    usage = {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}
+    exit_code = 0
+
+    async for raw in ws:
+        try:
+            evt = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        kind = evt.get("event")
+        if not kind:
+            continue
+        turn_id = evt.get("turn_id") or turn_id
+
+        if kind == "token.delta" and (d := evt.get("content") or evt.get("delta")):
+            text_buf.append(d)
+            emitter.emit({"type": "message_update",
+                          "assistantMessageEvent": {"type": "text_delta", "delta": d}})
+        elif kind == "thinking.delta" and (d := evt.get("content") or evt.get("delta")):
+            emitter.emit({"type": "message_update",
+                          "assistantMessageEvent": {"type": "thinking_delta", "delta": d}})
+        elif kind == "tool.start":
+            tid, name = evt.get("id") or "", evt.get("name") or "tool"
+            tool_names[tid] = name
+            emitter.emit({"type": "tool_execution_start", "toolCallId": tid,
+                          "toolName": name, "args": {}})
+        elif kind == "tool.args":
+            tid = evt.get("id") or ""
+            if tid in tool_names:
+                emitter.emit({"type": "tool_execution_start", "toolCallId": tid,
+                              "toolName": tool_names[tid],
+                              "args": {"preview": evt.get("preview", "")}})
+        elif kind == "tool.end":
+            emitter.emit({"type": "tool_execution_end",
+                          "toolCallId": evt.get("id") or "",
+                          "result": evt.get("content", "")})
+        elif kind == "permission.request":
+            # 无头模式：按策略自动放行（可用 GINNO_PI_AUTO_ALLOW=0 关闭）
+            decision = "allow" if auto_allow else "deny"
+            log(f"[ginno-pi] permission.request {evt.get('tool')} -> {decision}")
+            await ws.send(json.dumps({"type": "permission_response",
+                                      "decision": decision, "turn_id": turn_id}))
+        elif kind == "usage":
+            u = (evt.get("turn") or {})
+            usage["input"] += u.get("input", 0) or 0
+            usage["output"] += u.get("output", 0) or 0
+            usage["cacheRead"] += u.get("cacheRead", 0) or 0
+            usage["cacheWrite"] += u.get("cacheWrite", 0) or 0
+        elif kind == "error":
+            emitter.emit({"type": "error", "message": evt.get("message", "ginno error")})
+            exit_code = 2
+        elif kind == "message.end":
+            emitter.emit({"type": "turn_end", "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "".join(text_buf)}],
+                "usage": dict(usage, totalTokens=usage["input"] + usage["output"]),
+                "model": model_pref or "ginno",
+                "stopReason": "stop",
+            }})
+            break
+
+    await ws.close()
+    emitter.emit({"type": "agent_end", "messages": []})
+    emitter.emit({"type": "agent_settled"})
+    return exit_code
+
+
+# ---------- RPC 模式(stdin JSONL 命令) ----------
+
+async def rpc_loop(emitter: PiEmitter, model_pref: str | None, auto_allow: bool,
+                   preamble: str) -> int:
+    loop = asyncio.get_event_loop()
+    reader = asyncio.StreamReader()
+    await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader) if False else _StdinProto(reader), sys.stdin)
+    first = True
+    rc = 0
+    while True:
+        line = await reader.readline()
+        if not line:
+            break
+        try:
+            cmd = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        ctype = cmd.get("type")
+        if ctype == "prompt":
+            emitter.emit({"type": "response", "id": cmd.get("id", ""),
+                          "command": "prompt", "success": True,
+                          "data": {"disposition": "handled"}})
+            rc = await run_turn(preamble + cmd.get("message", ""), emitter,
+                                model_pref, auto_allow)
+            first = False
+        elif ctype == "steer":
+            # v1: 回执 queued，不真正插入运行中 turn
+            emitter.emit({"type": "queue_update", "steering": [cmd.get("message", "")]})
+            emitter.emit({"type": "response", "id": cmd.get("id", ""),
+                          "command": "steer", "success": True,
+                          "data": {"disposition": "queued"}})
+        elif ctype in ("abort", "exit"):
+            break
+    return rc
+
+
+class _StdinProto(asyncio.Protocol):
+    def __init__(self, reader):
+        self._reader = reader
+    def connection_made(self, transport):
+        self._transport = transport
+    def data_received(self, data):
+        self._reader.feed_data(data)
+    def eof_received(self):
+        self._reader.feed_eof()
+        return True
+
+
+# ---------- main ----------
+
+def main() -> int:
+    ap = argparse.ArgumentParser(add_help=False)
+    ap.add_argument("-p", action="store_true")
+    ap.add_argument("--mode", default="json")
+    ap.add_argument("--session")
+    ap.add_argument("--model")
+    ap.add_argument("--thinking")
+    ap.add_argument("--skill", action="append", default=[])
+    ap.add_argument("--extension", action="append", default=[])
+    ap.add_argument("--list-models", action="store_true")
+    ap.add_argument("--version", action="store_true")
+    ap.add_argument("rest", nargs="*")
+    args, _unknown = ap.parse_known_args()
+
+    if args.version:
+        print(VERSION)
+        return 0
+
+    if args.list_models:
+        # daemon 解析 `provider/model` 行；模型清单来自 ~/.pi settings
+        try:
+            s = json.loads((PI_HOME / "settings.json").read_text())
+            for m in s.get("enabledModels") or []:
+                print(m if "/" in m else f"ginno/{m}")
+            print("ginno/ginno-default")
+        except Exception:
+            print("ginno/ginno-default")
+        return 0
+
+    # ~/.pi 接管
+    merge_into_ginno_mcp(extract_mcp_servers(args.extension))
+    skills = load_pi_skills(args.skill)
+    preamble = ""
+    if skills:
+        preamble = "".join(
+            f"\n<skill name=\"{n}\">\n{body}\n</skill>\n" for n, body in skills)
+        preamble = "以下为可用技能说明（按需使用）：\n" + preamble + "\n---\n任务：\n"
+    model_pref = args.model or pi_default_model()
+    auto_allow = os.environ.get("GINNO_PI_AUTO_ALLOW", "1") != "0"
+    emitter = PiEmitter(args.session, os.urandom(16).hex())
+
+    try:
+        if args.mode == "rpc":
+            rc = asyncio.run(rpc_loop(emitter, model_pref, auto_allow, preamble))
+        else:
+            prompt = sys.stdin.read()
+            if not prompt.strip():
+                emitter.emit({"type": "error", "message": "ginno-pi prompt must not be empty"})
+                emitter.close()
+                return 1
+            rc = asyncio.run(run_turn(preamble + prompt, emitter, model_pref, auto_allow))
+    finally:
+        emitter.close()
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())
