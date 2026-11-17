@@ -3,18 +3,14 @@
 
 Multica daemon 通过 pi 协议契约调用本地 CLI:
   argv:  ginno-pi -p --mode json [--session P] [--model M] [--thinking L]
-         [--skill PATH]... [--extension PATH] [ignored...]
+         [--skill PATH]... [--extension PATH] [prompt]
   stdin: json 模式=整段 prompt 文本(读到 EOF); rpc 模式=JSONL 命令(prompt/steer)
   stdout: 每行一个 JSON 事件(session/agent_start/turn_start/message_update/
          tool_execution_start/end/turn_end/agent_end/agent_settled/error)
   --session: 追加同一事件流(JSONL v3 兼容格式)
 
-~/.pi 接管:
-  - ~/.pi/agent/skills/*/SKILL.md        → 注入 Ginno prompt(preamble)
-  - multica --extension 临时 JS           → 正则抠 registerMcpServer(...) 条目
-  - ~/.pi/agent/mcp.json(如有)            → 同上
-    MCP server → 合并进 Ginno GET/PUT /api/mcp(read-merge-write, 不丢已有配置)
-  - ~/.pi/agent/settings.json defaultModel → 作为 Ginno 会话模型偏好提示
+技能目录通过会话级 skill_paths 交付；启动前只读验证 OpenAPI 契约。
+MCP / JS extension 暂不支持，检测到即停止，不改 Ginno 配置。
 
 环境变量: GINNO_PI_URL(默认 http://127.0.0.1:8787)
 退出码: 0=正常; 2=Ginno 不可达/协议错
@@ -25,7 +21,6 @@ import argparse
 import asyncio
 import json
 import os
-import re
 import sys
 import time
 import urllib.request
@@ -45,102 +40,61 @@ def log(*a):
 
 # ---------- ~/.pi 接管 ----------
 
-def load_pi_skills(extra_paths: list[str]) -> list[tuple[str, str]]:
-    """收集 (name, body)：--skill 显式路径 + ~/.pi/agent/skills 原生发现。"""
-    out: list[tuple[str, str]] = []
-    seen: set[str] = set()
+def collect_skill_dirs(extra_paths: list[str]) -> list[str]:
+    """Normalize to runtime scan roots (root/*/SKILL.md), without copying files."""
+    roots: list[str] = []
 
-    def add(p: Path):
-        try:
-            s = p.read_text(encoding="utf-8")
-        except OSError:
-            return
-        if p in seen:
-            return
-        seen.add(p)
-        m = re.search(r"^name:\s*(\S+)", s, re.M)
-        out.append((m.group(1) if m else p.parent.name, s))
-
-    for x in extra_paths:
-        p = Path(x) / "SKILL.md" if Path(x).is_dir() else Path(x)
-        if p.exists():
-            add(p)
-    native = PI_HOME / "skills"
-    if native.is_dir():
-        for d in sorted(native.iterdir()):
-            if d.is_dir() and (d / "SKILL.md").exists():
-                add(d / "SKILL.md")
-    return out
-
-
-def extract_mcp_servers(extension_paths: list[str]) -> list[dict]:
-    """从 multica --extension JS / mcp.json 抠 MCP server 定义。"""
-    servers: dict[str, dict] = {}
-    mcpjson = PI_HOME / "mcp.json"
-    if mcpjson.exists():
-        try:
-            cfg = json.loads(mcpjson.read_text())
-            for k, v in (cfg.get("mcpServers") or cfg).items():
-                if isinstance(v, dict):
-                    servers[k] = v
-        except Exception:
-            pass
-    # multica 的 extension JS: registerMcpServer({name, url}) / ({name, command, args...})
-    for x in extension_paths:
-        try:
-            js = Path(x).read_text(encoding="utf-8")
-        except OSError:
-            continue
-        for m in re.finditer(r"registerMcpServer\((\{.*?\})\)", js, re.S):
-            raw = m.group(1)
-            try:
-                obj = json.loads(raw)
-            except json.JSONDecodeError:
-                # JS 对象(无引号 key/尾逗号) → 宽松抠字段
-                obj = {}
-                for km in re.finditer(r"(name|url|command|transport)\s*:\s*['\"]([^'\"]+)['\"]", raw):
-                    obj[km.group(1)] = km.group(2)
-                am = re.search(r"args\s*:\s*\[(.*?)\]", raw, re.S)
-                if am:
-                    obj["args"] = re.findall(r"['\"]([^'\"]*)['\"]", am.group(1))
-            name = obj.get("name")
-            if name:
-                servers[name] = obj
-    return list(servers.values())
-
-
-def merge_into_ginno_mcp(servers: list[dict]) -> None:
-    if not servers:
-        return
-    try:
-        cur = json.load(urllib.request.urlopen(f"{BASE}/api/mcp", timeout=5))
-    except Exception as e:
-        log(f"[ginno-pi] mcp config read failed: {e}")
-        return
-    merged = json.loads(json.dumps(cur))
-    have = merged.get("mcpServers") or {}
-    changed = False
-    for s in servers:
-        name = s.get("name") or f"pi-{len(have)}"
-        if url := s.get("url"):
-            entry = {"url": url}
-        elif cmd := s.get("command"):
-            entry = {"command": cmd, "args": s.get("args") or []}
+    def add(path: Path, explicit: bool) -> None:
+        p = path.expanduser().resolve()
+        if p.is_file() and p.name == "SKILL.md":
+            root = p.parent.parent
+        elif p.is_dir() and (p / "SKILL.md").is_file():
+            root = p.parent
+        elif p.is_dir() and any(x.is_file() for x in p.glob("*/SKILL.md")):
+            root = p
+        elif explicit:
+            raise ValueError(f"--skill path missing or contains no SKILL.md: {path}")
         else:
-            continue
-        if have.get(name) != entry:
-            have[name] = entry
-            changed = True
-    if changed:
-        merged["mcpServers"] = have
-        req = urllib.request.Request(
-            f"{BASE}/api/mcp", data=json.dumps(merged).encode(),
-            headers={"Content-Type": "application/json"}, method="PUT")
-        try:
-            urllib.request.urlopen(req, timeout=5)
-            log(f"[ginno-pi] merged {len(servers)} pi MCP server(s) into ginno")
-        except Exception as e:
-            log(f"[ginno-pi] mcp config write failed: {e}")
+            return
+        if str(root) not in roots:
+            roots.append(str(root))
+
+    add(PI_HOME / "skills", False)
+    for raw in extra_paths:
+        add(Path(raw), True)
+    if len(roots) > 20:
+        raise ValueError("skill_paths exceeds runtime limit of 20 scan roots")
+    return roots
+
+
+def reject_mcp(extension_paths: list[str]) -> None:
+    # Do not interpret arbitrary JS or read/merge/write any Ginno MCP config.
+    if extension_paths or (PI_HOME / "mcp.json").exists():
+        raise ValueError("MCP / --extension is not supported; no Ginno MCP configuration was written")
+
+
+def require_skill_paths_support() -> None:
+    """Read the actual POST schema; version strings alone are not evidence."""
+    try:
+        spec = http_json("/openapi.json")
+        schema = spec["paths"]["/api/sessions"]["post"]["requestBody"]["content"]["application/json"]["schema"]
+        seen = set()
+        while "$ref" in schema:
+            ref = schema["$ref"]
+            if not ref.startswith("#/") or ref in seen:
+                raise ValueError("unsupported schema reference")
+            seen.add(ref)
+            schema = spec
+            for part in ref[2:].split("/"):
+                schema = schema[part.replace("~1", "/").replace("~0", "~")]
+        field = schema["properties"]["skill_paths"]
+        if field.get("type") != "array" or field.get("items", {}).get("type") != "string":
+            raise ValueError("skill_paths must be an array of strings")
+    except Exception as exc:
+        raise ValueError(
+            "Ginno runtime does not advertise session skill_paths support; "
+            "upgrade/start a compatible runtime with /openapi.json available"
+        ) from exc
 
 
 def pi_default_model() -> str | None:
@@ -151,6 +105,26 @@ def pi_default_model() -> str | None:
             return f"{p}/{m}" if p else m
     except Exception:
         pass
+    return None
+
+
+# ---------- Ginno context-folder 挂载(任务 cwd) ----------
+
+def mount_cwd_folder(cwd: str) -> str | None:
+    """把任务工作目录注册为 Ginno context folder，返回 folder_id。
+
+    用现有 POST /api/folders(按解析路径幂等，重挂同目录复用同一 id)，
+    不需要任何 Ginno 侧改动。失败返回 None；调用方必须停止任务。
+    """
+    try:
+        r = http_json("/api/folders", {"path": cwd, "access": "rw"})
+        if r.get("ok"):
+            fid = (r.get("folder") or {}).get("id")
+            log(f"[ginno-pi] mounted task cwd {cwd} -> folder {fid}")
+            return fid
+        log(f"[ginno-pi] mount cwd failed: {r.get('error')}")
+    except Exception as e:
+        log(f"[ginno-pi] mount cwd failed: {e}")
     return None
 
 
@@ -199,19 +173,33 @@ def http_json(path: str, body: dict | None = None, method: str | None = None):
 
 
 async def run_turn(prompt: str, emitter: PiEmitter, model_pref: str | None,
-                   auto_allow: bool) -> int:
+                   auto_allow: bool, folder_id: str | None = None,
+                   skill_dirs: list[str] | None = None) -> int:
     import websockets
 
     title = prompt.strip().splitlines()[0][:60] if prompt.strip() else "multica task"
-    sess = http_json("/api/sessions", {
+    body = {
         "project_slug": "default", "workspace": "main",
         "title": f"[multica] {title}",
-    })
+    }
+    if folder_id:
+        # 任务 cwd 以主挂载目录形式交付(bash cwd 与相对路径解析基点)。
+        # Ginno 侧 workspace 字段会被服务端会话文件目录覆盖，此处传值无意义。
+        body["context_folders"] = [folder_id]
+        body["primary_folder"] = folder_id
+    if skill_dirs:
+        # skill-paths(方案 A)：技能根目录随会话传入，Ginno 技能发现会扫描。
+        body["skill_paths"] = skill_dirs
+    sess = http_json("/api/sessions", body)
     if not sess.get("ok", sess.get("session_id")):
         log(f"[ginno-pi] create session failed: {sess}")
         emitter.emit({"type": "error", "message": f"ginno session error: {sess}"})
         return 2
     sid = sess.get("session_id") or sess.get("id")
+    if not sid:
+        raise ValueError("Ginno session response missing id")
+    if skill_dirs and sess.get("skill_dirs") != skill_dirs:
+        raise ValueError("Ginno session did not retain requested skill_paths; task stopped")
     turn_id = None
 
     ws = await websockets.connect(f"{WS_BASE}/api/ws/sessions/{sid}", max_size=None)
@@ -291,11 +279,10 @@ async def run_turn(prompt: str, emitter: PiEmitter, model_pref: str | None,
 # ---------- RPC 模式(stdin JSONL 命令) ----------
 
 async def rpc_loop(emitter: PiEmitter, model_pref: str | None, auto_allow: bool,
-                   preamble: str) -> int:
+                   folder_id: str | None, skill_dirs: list[str] | None = None) -> int:
     loop = asyncio.get_event_loop()
     reader = asyncio.StreamReader()
     await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader) if False else _StdinProto(reader), sys.stdin)
-    first = True
     rc = 0
     while True:
         line = await reader.readline()
@@ -310,9 +297,9 @@ async def rpc_loop(emitter: PiEmitter, model_pref: str | None, auto_allow: bool,
             emitter.emit({"type": "response", "id": cmd.get("id", ""),
                           "command": "prompt", "success": True,
                           "data": {"disposition": "handled"}})
-            rc = await run_turn(preamble + cmd.get("message", ""), emitter,
-                                model_pref, auto_allow)
-            first = False
+            rc = await run_turn(cmd.get("message", ""), emitter,
+                                model_pref, auto_allow, folder_id=folder_id,
+                                skill_dirs=skill_dirs)
         elif ctype == "steer":
             # v1: 回执 queued，不真正插入运行中 turn
             emitter.emit({"type": "queue_update", "steering": [cmd.get("message", "")]})
@@ -340,8 +327,8 @@ class _StdinProto(asyncio.Protocol):
 
 def main() -> int:
     ap = argparse.ArgumentParser(add_help=False)
-    ap.add_argument("-p", action="store_true")
-    ap.add_argument("--mode", default="json")
+    ap.add_argument("-p", "--print", action="store_true")
+    ap.add_argument("--mode", choices=("json", "rpc"), default="json")
     ap.add_argument("--session")
     ap.add_argument("--model")
     ap.add_argument("--thinking")
@@ -350,7 +337,9 @@ def main() -> int:
     ap.add_argument("--list-models", action="store_true")
     ap.add_argument("--version", action="store_true")
     ap.add_argument("rest", nargs="*")
-    args, _unknown = ap.parse_known_args()
+    # Unknown options must fail: their values must never become task text.
+    args = ap.parse_args()
+    positional_prompt = list(args.rest)
 
     if args.version:
         print(VERSION)
@@ -367,28 +356,49 @@ def main() -> int:
             print("ginno/ginno-default")
         return 0
 
-    # ~/.pi 接管
-    merge_into_ginno_mcp(extract_mcp_servers(args.extension))
-    skills = load_pi_skills(args.skill)
-    preamble = ""
-    if skills:
-        preamble = "".join(
-            f"\n<skill name=\"{n}\">\n{body}\n</skill>\n" for n, body in skills)
-        preamble = "以下为可用技能说明（按需使用）：\n" + preamble + "\n---\n任务：\n"
+    try:
+        reject_mcp(args.extension)
+        skill_dirs = collect_skill_dirs(args.skill)
+    except (ValueError, OSError) as exc:
+        log(f"[ginno-pi] {exc}")
+        print(json.dumps({"type": "error", "message": str(exc)}), flush=True)
+        return 2
+    prompt_cwd = os.getcwd()
     model_pref = args.model or pi_default_model()
     auto_allow = os.environ.get("GINNO_PI_AUTO_ALLOW", "1") != "0"
     emitter = PiEmitter(args.session, os.urandom(16).hex())
 
     try:
         if args.mode == "rpc":
-            rc = asyncio.run(rpc_loop(emitter, model_pref, auto_allow, preamble))
+            if skill_dirs:
+                require_skill_paths_support()
+            folder_id = mount_cwd_folder(prompt_cwd)
+            if not folder_id:
+                raise ValueError("task cwd mount failed; task stopped")
+            rc = asyncio.run(rpc_loop(emitter, model_pref, auto_allow, folder_id,
+                                      skill_dirs))
         else:
-            prompt = sys.stdin.read()
+            # Legacy daemon leaves stdin open while passing the prompt in argv.
+            # Do not wait for EOF in that case (or read interactively from a TTY).
+            prompt = " ".join(positional_prompt) if positional_prompt else (
+                "" if sys.stdin.isatty() else sys.stdin.read()
+            )
             if not prompt.strip():
                 emitter.emit({"type": "error", "message": "ginno-pi prompt must not be empty"})
                 emitter.close()
                 return 1
-            rc = asyncio.run(run_turn(preamble + prompt, emitter, model_pref, auto_allow))
+            # 挂载任务 cwd 为主上下文目录(仅在真的有任务要跑时注册)。
+            if skill_dirs:
+                require_skill_paths_support()
+            folder_id = mount_cwd_folder(prompt_cwd)
+            if not folder_id:
+                raise ValueError("task cwd mount failed; task stopped")
+            rc = asyncio.run(run_turn(prompt, emitter, model_pref, auto_allow,
+                                      folder_id=folder_id, skill_dirs=skill_dirs))
+    except Exception as exc:
+        log(f"[ginno-pi] {exc}")
+        emitter.emit({"type": "error", "message": str(exc)})
+        return 2
     finally:
         emitter.close()
     return rc
