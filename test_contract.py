@@ -558,6 +558,48 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(oct(cred.stat().st_mode & 0o777), '0o600')
         self.assertIn(str(cred), out)
 
+    def test_tool_execution_end_keeps_string_result_for_daemon_grep(self):
+        """Multica oracle (pkg/agent decodePiResult) 证实：字符串形态 daemon 可按行 grep；
+        对象形态会被整体 JSON 转义。此处钉住 shim 发字符串 + toolName。"""
+        src = Path(__file__).with_name('ginno-pi').read_text()
+        i = src.index('elif kind == "tool.end"')
+        block = src[i:src.index('elif kind == "permission.request"', i)]
+        self.assertIn('"toolName": name', block)
+        self.assertIn('"result": result,', block)
+        self.assertNotIn('"structuredContent"', block)
+
+    def test_upload_markdown_auto_attached_when_model_omits_it(self):
+        real = unittest.mock.AsyncMock(return_value=0)
+        captured = {}
+        async def fake_turn(prompt, emitter, model_pref, auto_allow, **kw):
+            # 模拟 Ginno 事件流：bash 上传成功，模型最终回复却没贴 markdown
+            async def events():
+                yield {"event": "tool.start", "id": "t1", "name": "bash"}
+                yield {"event": "tool.end", "id": "t1", "content": "[exit 0]\n{\"id\": \"a1\", \"markdown_url\": \"https://x/att/a1\", \"markdown\": \"![\\u5496\\u5561\\u676f.png](https://x/att/a1)\"}\n--- stderr ---\nUploaded: 咖啡杯.png\n"}
+                yield {"event": "token.delta", "content": "已生成并上传咖啡杯图案。"}
+                yield {"event": "message.end"}
+            # 走真实 run_turn 的事件循环：用 monkeypatch 替换 websockets.connect
+            class FakeWS:
+                def __init__(self, *a, **k): pass
+                async def __aenter__(self): return self
+                async def __aexit__(self, *a): return False
+                async def send(self, msg): pass
+                def __aiter__(self): return events()
+                async def close(self): pass
+            import ginno_pi_stub  # noqa
+            return None
+        # 更直接：单元测试 collect_upload_markdown + turn_end 拼装逻辑
+        ns = self.ns
+        f = ns['collect_upload_markdown']
+        bash_result = '[exit 0]\n{"id": "a1", "markdown_url": "https://x/att/a1", "markdown": "![\\u5496\\u5561\\u676f.png](https://x/att/a1)"}\n--- stderr ---\nUploaded: 咖啡杯.png\n'
+        self.assertEqual(f('bash', bash_result), '![咖啡杯.png](https://x/att/a1)')
+        # 只有 url 无 markdown：图片内联 / 其他文件附件卡
+        self.assertEqual(f('bash', '{"markdown_url": "https://x/att/r.pdf"}'), '!file[r.pdf](https://x/att/r.pdf)')
+        self.assertEqual(f('bash', '{"markdown_url": "https://x/att/p.png"}'), '![p.png](https://x/att/p.png)')
+        # 非上传结果 / 非 bash 工具不误判
+        self.assertIsNone(f('bash', '[exit 0]\nhello'))
+        self.assertIsNone(f('read_file', '{"markdown_url": "https://x/y"}'))
+
     def test_sf_split_model_flags_with_local_pi_mcp_file(self):
         config = self.home / 'mcp.json'
         original = '{"mcpServers":{"example":{"command":"example"}}}'

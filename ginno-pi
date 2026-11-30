@@ -26,6 +26,7 @@ import asyncio
 import fcntl
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -524,6 +525,40 @@ class PiEmitter:
             self.lock.close()
 
 
+# ---------- Multica 附件回贴 ----------
+#
+# `multica chat upload` 只把文件存到服务端并打印一段 markdown（stdout 是 JSON，
+# 含 markdown_url / markdown）；Pi 协议要求 agent 把它贴进最终回复，前端才会渲染。
+# 模型经常只描述"已上传"而漏贴——shim 在转发 bash 结果时顺带收集，turn_end 自动附加。
+
+_UPLOAD_JSON = re.compile(r'"markdown_url"\s*:\s*"([^"\s]+)"')
+_UPLOAD_MARKDOWN = re.compile(r'"markdown"\s*:\s*"((?:[^"\\]|\\.)*)"')
+
+
+def collect_upload_markdown(tool_name: str, result) -> str | None:
+    """从 tool.end 结果里抠出 upload 返回的 markdown；只认 JSON 字段，不猜路径。"""
+    if tool_name not in ("bash", "shell", "exec") or not isinstance(result, str):
+        return None
+    if "multica chat upload" not in result and '"markdown_url"' not in result:
+        return None
+    m = _UPLOAD_MARKDOWN.search(result)
+    if m:
+        try:
+            return json.loads('"' + m.group(1) + '"')
+        except ValueError:
+            return None
+    u = _UPLOAD_JSON.search(result)
+    if u:
+        # 只有 URL 没有 markdown：按 attachmentMarkdown 规则重建（图片内联，其余附件卡）
+        url = json.loads('"' + u.group(1) + '"')
+        name = url.rsplit("/", 1)[-1].split("?")[0] or "attachment"
+        ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
+        if ext in ("png", "jpg", "jpeg", "gif", "webp"):
+            return f"![{name}]({url})"
+        return f"!file[{name}]({url})"
+    return None
+
+
 # ---------- Ginno 会话驱动 ----------
 
 def http_json(path: str, body: dict | None = None, method: str | None = None):
@@ -641,6 +676,7 @@ async def run_turn(prompt: str, emitter: PiEmitter, model_pref: dict | None,
     await ws.send(json.dumps({"type": "invoke", "message": prompt, "turn_id": turn_id}))
 
     text_buf: list[str] = []
+    uploads: list[str] = []
     tool_names: dict[str, str] = {}   # id -> name
     usage = {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}
     exit_code = 0
@@ -675,9 +711,20 @@ async def run_turn(prompt: str, emitter: PiEmitter, model_pref: dict | None,
                               "toolName": tool_names[tid],
                               "args": {"preview": evt.get("preview", "")}})
         elif kind == "tool.end":
+            tid = evt.get("id") or ""
+            name = tool_names.get(tid, "bash")
+            result = evt.get("content", "")
+            # 保持 Multica 上游 decodePiResult 的字符串形态（对象形态会被整体 JSON 转义，
+            # 让 SF daemon 按行 grep "Uploaded …(attachment ID:…)" 更难匹配）。
+            # 真正的附件关联靠 MULTICA_TASK_ID 等会话级环境透传（见 env_passthrough）。
             emitter.emit({"type": "tool_execution_end",
-                          "toolCallId": evt.get("id") or "",
-                          "result": evt.get("content", "")})
+                          "toolCallId": tid,
+                          "toolName": name,
+                          "result": result,
+                          "isError": bool(evt.get("is_error") or evt.get("error"))})
+            snippet = collect_upload_markdown(name, result)
+            if snippet and snippet not in uploads:
+                uploads.append(snippet)
         elif kind == "permission.request":
             # 无头模式：按策略自动放行（可用 GINNO_PI_AUTO_ALLOW=0 关闭）
             decision = "allow" if auto_allow else "deny"
@@ -698,9 +745,14 @@ async def run_turn(prompt: str, emitter: PiEmitter, model_pref: dict | None,
             emitter.emit({"type": "error", "message": evt.get("message", "ginno error")})
             exit_code = 2
         elif kind == "message.end":
+            final_text = "".join(text_buf)
+            missing = [u for u in uploads if u not in final_text]
+            if missing:
+                final_text = (final_text.rstrip() + "\n\n" if final_text.strip() else "") + "\n".join(missing)
+                log(f"[ginno-pi] attached {len(missing)} uploaded file(s) to reply (model omitted the markdown)")
             emitter.emit({"type": "turn_end", "message": {
                 "role": "assistant",
-                "content": [{"type": "text", "text": "".join(text_buf)}],
+                "content": [{"type": "text", "text": final_text}],
                 "usage": dict(usage, totalTokens=usage["input"] + usage["output"]),
                 "model": actual_model,
                 "provider": provider,
