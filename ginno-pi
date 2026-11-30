@@ -2,15 +2,16 @@
 """ginno-pi — 把 Ginno 伪装成 pi coding agent 供 Multica 驱动。
 
 Multica daemon 通过 pi 协议契约调用本地 CLI:
-  argv:  ginno-pi -p --mode json [--session P] [--model M] [--thinking L]
+  argv:  ginno-pi -p --mode json [--session P] [--provider P] [--model M] [--thinking L]
          [--skill PATH]... [--extension PATH] [prompt]
   stdin: json 模式=整段 prompt 文本(读到 EOF); rpc 模式=JSONL 命令(prompt/steer)
   stdout: 每行一个 JSON 事件(session/agent_start/turn_start/message_update/
          tool_execution_start/end/turn_end/agent_end/agent_settled/error)
-  --session: 追加同一事件流(JSONL v3 兼容格式)
+  --session: 持久绑定 Ginno 会话，后续调用续接同一会话
 
 技能目录通过会话级 skill_paths 交付；启动前只读验证 OpenAPI 契约。
-MCP / JS extension 暂不支持，检测到即停止，不改 Ginno 配置。
+MCP 通过 --extension(Multica 生成的 mcp-extension.mjs)静态解析后以 mcp_servers
+交付给会话级 MCP 接口，不执行 JS；Pi 用户级 MCP 配置留给原生 Pi。
 
 环境变量: GINNO_PI_URL(默认 http://127.0.0.1:8787)
 退出码: 0=正常; 2=Ginno 不可达/协议错
@@ -19,10 +20,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import fcntl
 import json
 import os
 import sys
+import tempfile
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -70,10 +75,96 @@ def collect_skill_dirs(extra_paths: list[str]) -> list[str]:
     return roots
 
 
-def reject_mcp(extension_paths: list[str]) -> None:
-    # Do not interpret arbitrary JS or read/merge/write any Ginno MCP config.
-    if extension_paths or (PI_HOME / "mcp.json").exists():
-        raise ValueError("MCP / --extension is not supported; no Ginno MCP configuration was written")
+# ---------- Multica mcp-extension.mjs → 会话级 mcp_servers ----------
+
+_EXTENSION_HEAD = "const servers = JSON.parse("
+_EXTENSION_TAIL = ");"
+_MAX_EXTENSION_BYTES = 256 * 1024
+
+
+class MCPServerRef:
+    """Ginno SessionMCPServer 的可序列化形态；signature 用于续接时比对。"""
+    def __init__(self, name: str, url: str, transport: str = "streamable-http"):
+        self.name, self.url, self.transport = name, url, transport
+
+    def body(self) -> dict:
+        return {"name": self.name, "transport": self.transport, "url": self.url}
+
+    def signature(self) -> list:
+        return [self.name, self.transport, self.url]
+
+
+def parse_mcp_extension(path: str) -> list[MCPServerRef]:
+    """静态解析 Multica writePiMcpExtension 生成的脚本。
+
+    形态：const servers = JSON.parse("<json 字符串字面量>");
+          export default function (pi) { ... pi.registerMcpServer(name, config); ... }
+    只读第一个 JSON.parse 的字符串字面量；任何其他形态都拒绝，不执行 JS。
+    """
+    p = Path(path)
+    if p.stat().st_size > _MAX_EXTENSION_BYTES:
+        raise ValueError(f"MCP extension too large: {p}")
+    text = p.read_text(encoding="utf-8")
+    if not text.startswith(_EXTENSION_HEAD):
+        raise ValueError("Unrecognized Multica MCP extension format; refusing to run without its MCP servers")
+    decoder = json.JSONDecoder()
+    try:
+        literal, end = decoder.raw_decode(text, len(_EXTENSION_HEAD))
+    except json.JSONDecodeError as exc:
+        raise ValueError("Malformed MCP extension JSON literal") from exc
+    if not isinstance(literal, str) or text[end:end + 2] != _EXTENSION_TAIL:
+        raise ValueError("Unrecognized Multica MCP extension format; refusing to run without its MCP servers")
+    if "pi.registerMcpServer(" not in text[end:]:
+        raise ValueError("MCP extension does not register servers via Pi API; refusing to run")
+    servers = json.loads(literal)
+    if not isinstance(servers, dict) or not servers:
+        raise ValueError("MCP extension carries no servers; refusing to run without its MCP servers")
+    return [mcp_server_ref(name, cfg) for name, cfg in servers.items()]
+
+
+def mcp_server_ref(name: str, cfg: dict) -> MCPServerRef:
+    if not isinstance(cfg, dict):
+        raise ValueError(f"MCP server {name!r}: unsupported configuration shape")
+    kind = cfg.get("type") or ("http" if cfg.get("url") else "stdio" if cfg.get("command") else None)
+    if kind in ("http", "streamable-http"):
+        url = cfg.get("url")
+        if not isinstance(url, str) or not url:
+            raise ValueError(f"MCP server {name!r}: missing url")
+        if cfg.get("headers"):
+            raise ValueError(
+                f"MCP server {name!r}: inline headers/tokens are not accepted; configure a credential "
+                f"reference in Ginno's session-trust.json instead")
+        return MCPServerRef(name, url, "streamable-http")
+    if kind == "sse":
+        raise ValueError(f"MCP server {name!r}: SSE transport is not supported by Ginno session MCP (use Streamable HTTP)")
+    raise ValueError(
+        f"MCP server {name!r}: transport {kind!r} (stdio/local command) is not supported by Ginno session MCP; "
+        f"only pre-approved Streamable HTTP servers can be attached")
+
+
+def require_session_mcp_support() -> None:
+    """OpenAPI 能力探测：x-ginno-session-mcp 必须为 1，否则旧 runtime 会静默忽略 mcp_servers。"""
+    spec = http_json("/openapi.json")
+    op = spec["paths"]["/api/sessions"]["post"]
+    if op.get("x-ginno-session-mcp") != 1:
+        raise ValueError(
+            "Ginno runtime does not advertise session MCP support (x-ginno-session-mcp != 1); "
+            "upgrade/start a compatible runtime — refusing to run without the task's MCP servers")
+
+
+def verify_session_mcp(sess: dict, requested: list[MCPServerRef]) -> None:
+    """创建/续接后核对：每个请求的 server 都必须 connected（零工具也算 connected）。"""
+    mcp = sess.get("mcp")
+    if not isinstance(mcp, dict) or mcp.get("ok") is not True or mcp.get("version") != 1:
+        raise ValueError("Ginno session response lacks a valid mcp block; task stopped")
+    by_name = {s.get("name"): s for s in (mcp.get("servers") or []) if isinstance(s, dict)}
+    problems = []
+    for ref in requested:
+        state = by_name.get(ref.name, {}).get("state")
+        if state != "connected":
+            problems.append(f"{ref.name}={state or 'missing'}")
+    if problems:
+        raise ValueError("Session MCP servers not connected: " + ", ".join(problems) + "; task stopped")
 
 
 def require_skill_paths_support() -> None:
@@ -100,15 +191,64 @@ def require_skill_paths_support() -> None:
         ) from exc
 
 
-def pi_default_model() -> str | None:
-    try:
-        s = json.loads((PI_HOME / "settings.json").read_text())
-        p, m = s.get("defaultProvider"), s.get("defaultModel")
-        if m:
-            return f"{p}/{m}" if p else m
-    except Exception:
-        pass
-    return None
+def model_catalog() -> tuple[list[dict], dict | None]:
+    payload = http_json("/api/model_configs")
+    models = {}
+    default = None
+    for config in payload["configs"]:
+        if not config.get("enabled") or config.get("kind") == "asr":
+            continue
+        provider = config["id"]
+        names = config.get("models") or []
+        preferred = config.get("default_model") or next(iter(names), None)
+        for name in names or ([preferred] if preferred else []):
+            if not name or any(c.isspace() for c in provider + name):
+                continue
+            model = {"provider": provider, "id": name, "name": name}
+            models[f"{provider}/{name}"] = model
+            if provider == payload.get("default_config") and name == preferred:
+                default = model
+    return list(models.values()), default
+
+
+def resolve_model(selection: str | None, provider: str | None = None) -> dict | None:
+    if provider and not selection:
+        raise ValueError("--provider requires --model")
+    if not provider and (not selection or selection == "ginno/ginno-default"):
+        return None
+    models, _ = model_catalog()
+    if provider:
+        for model in models:
+            if model["provider"] == provider and selection in (model["id"], f"{provider}/{model['id']}"):
+                return model
+        raise ValueError(f"Model {selection!r} is unavailable for Ginno provider {provider!r}; refresh the Pi model catalog")
+    exact = next((m for m in models if f"{m['provider']}/{m['id']}" == selection), None)
+    if exact:
+        return exact
+    matches = [m for m in models if m["id"] == selection]
+    if len(matches) == 1:
+        return matches[0]
+    if matches:
+        raise ValueError(f"Ambiguous model {selection!r}; select a provider/model from Ginno's catalog")
+    raise ValueError(f"Model {selection!r} is unavailable in Ginno; refresh the Pi model catalog")
+
+
+def probe_rpc_models() -> int:
+    models, default = model_catalog()
+    data = {"get_state": {"model": default}, "get_available_models": {"models": models}}
+    for line in sys.stdin:
+        request = json.loads(line)
+        command = request.get("type")
+        if command == "exit":
+            break
+        response = {"type": "response", "id": request.get("id"), "command": command,
+                    "success": command in data}
+        if command in data:
+            response["data"] = data[command]
+        else:
+            response["error"] = "Unsupported command in model discovery mode"
+        print(json.dumps(response, ensure_ascii=False), flush=True)
+    return 0
 
 
 # ---------- Ginno context-folder 挂载(任务 cwd) ----------
@@ -134,21 +274,72 @@ def mount_cwd_folder(cwd: str) -> str | None:
 # ---------- 事件输出(stdout + session 文件) ----------
 
 class PiEmitter:
-    def __init__(self, session_path: str | None, session_id: str):
+    def __init__(self, session_path: str | None):
+        self.path = Path(session_path).expanduser().resolve() if session_path else None
         self.fh = None
-        if session_path:
-            p = Path(session_path)
-            p.parent.mkdir(parents=True, exist_ok=True)
-            already = p.exists() and p.stat().st_size > 0
-            self.fh = p.open("a", encoding="utf-8")
-            if not already:
-                self.fh.write(json.dumps({"type": "session", "version": 3, "id": session_id,
-                                          "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime()),
-                                          "cwd": os.getcwd()}) + "\n")
-                self.fh.flush()
-        self.emit({"type": "session", "version": 3, "id": session_id,
-                   "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime()),
-                   "cwd": os.getcwd()})
+        self.lock = None
+        self.binding = None
+        self.started = False
+
+    def start(self, scope: dict) -> None:
+        if self.started:
+            return
+        header = None
+        if self.path:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            # The daemon may hold its own lock on the Pi transcript.
+            self.lock = self.path.with_name(self.path.name + ".ginno.lock").open("a")
+            try:
+                fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise ValueError("Pi session is already in use") from exc
+            binding_path = self.path.with_name(self.path.name + ".ginno.json")
+            if self.path.exists():
+                with self.path.open(encoding="utf-8") as transcript:
+                    first = transcript.readline()
+                if first.strip():
+                    header = json.loads(first)
+                    if (not isinstance(header, dict) or header.get("type") != "session"
+                            or not isinstance(header.get("id"), str) or not header["id"]):
+                        raise ValueError("Invalid Pi session header; cannot resume")
+            if binding_path.exists():
+                saved = json.loads(binding_path.read_text(encoding="utf-8"))
+                if (not isinstance(saved, dict) or saved.get("version") != 1
+                        or not isinstance(saved.get("ginno_id"), str) or not saved["ginno_id"]
+                        or not header or saved.get("pi_id") != header["id"]):
+                    raise ValueError("Pi transcript and Ginno binding do not match; cannot resume")
+                if saved.get("scope") != scope:
+                    raise ValueError("Pi session runtime, working directory, skill paths, or MCP servers changed; cannot resume")
+                self.binding = saved
+            elif header:
+                log("[ginno-pi] Existing Pi transcript has no Ginno binding; starting a new "
+                    "Ginno conversation once. Earlier turns are not imported.")
+            self.fh = self.path.open("a", encoding="utf-8")
+        if header is None:
+            header = {"type": "session", "version": 3, "id": os.urandom(16).hex(),
+                      "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime()),
+                      "cwd": scope["cwd"]}
+            self.emit(header)
+        else:
+            print(json.dumps(header, ensure_ascii=False), flush=True)
+        self.pi_id = header["id"]
+        self.started = True
+
+    def bind(self, ginno_id: str, scope: dict) -> None:
+        binding = {"version": 1, "pi_id": self.pi_id, "ginno_id": ginno_id, "scope": scope}
+        if self.path:
+            destination = self.path.with_name(self.path.name + ".ginno.json")
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.path.parent,
+                                             prefix=destination.name + ".", delete=False) as tmp:
+                temp_path = Path(tmp.name)
+                try:
+                    json.dump(binding, tmp, ensure_ascii=False)
+                    tmp.flush()
+                    os.fsync(tmp.fileno())
+                    os.replace(temp_path, destination)
+                finally:
+                    temp_path.unlink(missing_ok=True)
+        self.binding = binding
 
     def emit(self, evt: dict) -> None:
         line = json.dumps(evt, ensure_ascii=False)
@@ -160,56 +351,120 @@ class PiEmitter:
     def close(self):
         if self.fh:
             self.fh.close()
+        if self.lock:
+            self.lock.close()
 
 
 # ---------- Ginno 会话驱动 ----------
 
 def http_json(path: str, body: dict | None = None, method: str | None = None):
+    timeout = 30 if "/mcp" in path else (10 if body is None else 15)
     if body is None:
-        r = urllib.request.urlopen(f"{BASE}{path}", timeout=10)
+        req = urllib.request.Request(f"{BASE}{path}")
     else:
         req = urllib.request.Request(
             f"{BASE}{path}", data=json.dumps(body).encode(),
             headers={"Content-Type": "application/json"}, method=method or "POST")
-        r = urllib.request.urlopen(req, timeout=15)
+    try:
+        r = urllib.request.urlopen(req, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")[:2000]
+        exc.close()
+        try:
+            payload = json.loads(detail)
+        except ValueError:
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        text = f"Ginno {req.get_method()} {path.split('?')[0]} -> {exc.code}"
+        if payload.get("code"):
+            text += f" [{payload['code']}]"
+        if payload.get("error"):
+            text += f": {payload['error']}"
+        if payload.get("issues"):
+            text += f" issues={json.dumps(payload['issues'], ensure_ascii=False)}"
+        raise ValueError(text) from None
     return json.loads(r.read())
 
 
-async def run_turn(prompt: str, emitter: PiEmitter, model_pref: str | None,
+def session_context_matches(session: dict, scope: dict) -> bool:
+    folder_id = scope["folder_id"]
+    folders = session.get("context_folders")
+    if "context_dirs" in session:
+        # The live registry returns resolved mounts; persisted metadata returns IDs.
+        mounts = session["context_dirs"]
+        if not isinstance(mounts, list) or any(
+            not isinstance(mount, dict) or mount.get("missing") for mount in mounts
+        ):
+            return False
+        resolved_ids = [mount.get("id") for mount in mounts]
+        if folders is not None and folders != resolved_ids:
+            return False
+        folders = resolved_ids
+        if folder_id and session.get("primary_path") != scope["cwd"]:
+            return False
+    return (session.get("primary_folder") == folder_id
+            and (folders or []) == ([folder_id] if folder_id else [])
+            and (session.get("skill_dirs") or []) == scope["skill_dirs"])
+
+
+async def run_turn(prompt: str, emitter: PiEmitter, model_pref: dict | None,
                    auto_allow: bool, folder_id: str | None = None,
-                   skill_dirs: list[str] | None = None) -> int:
+                   skill_dirs: list[str] | None = None,
+                   mcp_servers: list[MCPServerRef] | None = None) -> int:
     import websockets
 
-    title = prompt.strip().splitlines()[0][:60] if prompt.strip() else "multica task"
-    body = {
-        "project_slug": "default", "workspace": "main",
-        "title": f"[multica] {title}",
-    }
-    if folder_id:
-        # 任务 cwd 以主挂载目录形式交付(bash cwd 与相对路径解析基点)。
-        # Ginno 侧 workspace 字段会被服务端会话文件目录覆盖，此处传值无意义。
-        body["context_folders"] = [folder_id]
-        body["primary_folder"] = folder_id
-    if skill_dirs:
-        # skill-paths(方案 A)：技能根目录随会话传入，Ginno 技能发现会扫描。
-        body["skill_paths"] = skill_dirs
-    sess = http_json("/api/sessions", body)
-    if not sess.get("ok", sess.get("session_id")):
-        log(f"[ginno-pi] create session failed: {sess}")
-        emitter.emit({"type": "error", "message": f"ginno session error: {sess}"})
-        return 2
-    sid = sess.get("session_id") or sess.get("id")
-    if not sid:
-        raise ValueError("Ginno session response missing id")
-    if skill_dirs and sess.get("skill_dirs") != skill_dirs:
-        raise ValueError("Ginno session did not retain requested skill_paths; task stopped")
-    turn_id = None
+    scope = {"runtime": BASE.rstrip("/"), "cwd": os.getcwd(), "folder_id": folder_id,
+             "skill_dirs": skill_dirs or [], "mcp": [r.signature() for r in mcp_servers or []]}
+    emitter.start(scope)
+    if emitter.binding:
+        sid = emitter.binding["ginno_id"]
+        try:
+            sess = http_json("/api/sessions/" + urllib.parse.quote(sid, safe=""))
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                exc.close()
+                raise ValueError("Bound Ginno session no longer exists; start a new Multica session") from exc
+            raise
+        if sess.get("id") != sid or not session_context_matches(sess, scope):
+            raise ValueError("Bound Ginno session context changed; cannot resume")
+        if mcp_servers:
+            status = http_json(f"/api/sessions/{urllib.parse.quote(sid, safe='')}/mcp")
+            verify_session_mcp({"mcp": status}, mcp_servers)
+    else:
+        title = prompt.strip().splitlines()[0][:60] if prompt.strip() else "multica task"
+        body = {"project_slug": "default", "workspace": "main", "title": f"[multica] {title}"}
+        if folder_id:
+            body.update(context_folders=[folder_id], primary_folder=folder_id)
+        if skill_dirs:
+            body["skill_paths"] = skill_dirs
+        if model_pref:
+            body.update(provider=model_pref["provider"], model=model_pref["id"])
+        if mcp_servers:
+            body["mcp_servers"] = [r.body() for r in mcp_servers]
+        sess = http_json("/api/sessions", body)
+        if not sess.get("ok", sess.get("session_id")):
+            raise ValueError(f"Ginno session creation failed: {sess.get('error', 'unknown error')}")
+        sid = sess.get("session_id") or sess.get("id")
+        if not isinstance(sid, str) or not sid:
+            raise ValueError("Ginno session response missing id")
+        if not session_context_matches(sess, scope):
+            raise ValueError("Ginno session did not retain requested context or skill_paths; task stopped")
+    provider = sess.get("provider") or sess.get("model_provider")
+    actual_model = sess.get("model_name") or sess.get("model")
+    if model_pref and (provider, actual_model) != (model_pref["provider"], model_pref["id"]):
+        raise ValueError("Ginno session model differs from the selected model; start a new chat to switch models")
+    if not emitter.binding:
+        if mcp_servers:
+            verify_session_mcp(sess, mcp_servers)
+        emitter.bind(sid, scope)
 
+    turn_id = os.urandom(8).hex()
     ws = await websockets.connect(f"{WS_BASE}/api/ws/sessions/{sid}", max_size=None)
     emitter.emit({"type": "agent_start"})
     emitter.emit({"type": "turn_start"})
 
-    await ws.send(json.dumps({"type": "invoke", "message": prompt, "turn_id": os.urandom(8).hex()}))
+    await ws.send(json.dumps({"type": "invoke", "message": prompt, "turn_id": turn_id}))
 
     text_buf: list[str] = []
     tool_names: dict[str, str] = {}   # id -> name
@@ -224,7 +479,8 @@ async def run_turn(prompt: str, emitter: PiEmitter, model_pref: str | None,
         kind = evt.get("event")
         if not kind:
             continue
-        turn_id = evt.get("turn_id") or turn_id
+        if evt.get("turn_id") not in (None, "", turn_id):
+            continue
 
         if kind == "token.delta" and (d := evt.get("content") or evt.get("delta")):
             text_buf.append(d)
@@ -260,6 +516,10 @@ async def run_turn(prompt: str, emitter: PiEmitter, model_pref: str | None,
             usage["output"] += u.get("output", 0) or 0
             usage["cacheRead"] += u.get("cacheRead", 0) or 0
             usage["cacheWrite"] += u.get("cacheWrite", 0) or 0
+        elif kind == "notice" and evt.get("i18n_key") == "stream.busy_wait":
+            exit_code = 2
+            emitter.emit({"type": "error", "message": evt.get("message", "Ginno session is busy")})
+            break
         elif kind == "error":
             emitter.emit({"type": "error", "message": evt.get("message", "ginno error")})
             exit_code = 2
@@ -268,10 +528,14 @@ async def run_turn(prompt: str, emitter: PiEmitter, model_pref: str | None,
                 "role": "assistant",
                 "content": [{"type": "text", "text": "".join(text_buf)}],
                 "usage": dict(usage, totalTokens=usage["input"] + usage["output"]),
-                "model": model_pref or "ginno",
-                "stopReason": "stop",
+                "model": actual_model,
+                "provider": provider,
+                "stopReason": "error" if exit_code else "stop",
             }})
             break
+    else:
+        exit_code = 2
+        emitter.emit({"type": "error", "message": "Ginno connection closed before turn completion"})
 
     await ws.close()
     emitter.emit({"type": "agent_end", "messages": []})
@@ -281,8 +545,9 @@ async def run_turn(prompt: str, emitter: PiEmitter, model_pref: str | None,
 
 # ---------- RPC 模式(stdin JSONL 命令) ----------
 
-async def rpc_loop(emitter: PiEmitter, model_pref: str | None, auto_allow: bool,
-                   folder_id: str | None, skill_dirs: list[str] | None = None) -> int:
+async def rpc_loop(emitter: PiEmitter, model_pref: dict | None, auto_allow: bool,
+                   folder_id: str | None, skill_dirs: list[str] | None = None,
+                   mcp_servers: list[MCPServerRef] | None = None) -> int:
     loop = asyncio.get_event_loop()
     reader = asyncio.StreamReader()
     await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader) if False else _StdinProto(reader), sys.stdin)
@@ -302,7 +567,7 @@ async def rpc_loop(emitter: PiEmitter, model_pref: str | None, auto_allow: bool,
                           "data": {"disposition": "handled"}})
             rc = await run_turn(cmd.get("message", ""), emitter,
                                 model_pref, auto_allow, folder_id=folder_id,
-                                skill_dirs=skill_dirs)
+                                skill_dirs=skill_dirs, mcp_servers=mcp_servers)
         elif ctype == "steer":
             # v1: 回执 queued，不真正插入运行中 turn
             emitter.emit({"type": "queue_update", "steering": [cmd.get("message", "")]})
@@ -334,10 +599,14 @@ def main() -> int:
     ap.add_argument("--mode", choices=("json", "rpc"), default="json")
     ap.add_argument("--session")
     ap.add_argument("--model")
+    ap.add_argument("--provider")
     ap.add_argument("--thinking")
     ap.add_argument("--skill", action="append", default=[])
     ap.add_argument("--extension", action="append", default=[])
     ap.add_argument("--list-models", action="store_true")
+    ap.add_argument("--no-session", action="store_true")
+    for flag in ("--no-skills", "--no-prompt-templates", "--no-context-files"):
+        ap.add_argument(flag, action="store_true")
     ap.add_argument("--version", action="store_true")
     ap.add_argument("rest", nargs="*")
     # Unknown options must fail: their values must never become task text.
@@ -348,38 +617,45 @@ def main() -> int:
         print(VERSION)
         return 0
 
-    if args.list_models:
-        # daemon 解析 `provider/model` 行；模型清单来自 ~/.pi settings
-        try:
-            s = json.loads((PI_HOME / "settings.json").read_text())
-            for m in s.get("enabledModels") or []:
-                print(m if "/" in m else f"ginno/{m}")
-            print("ginno/ginno-default")
-        except Exception:
-            print("ginno/ginno-default")
-        return 0
+    try:
+        if args.list_models:
+            models, _ = model_catalog()
+            for model in models:
+                print(f"{model['provider']}/{model['id']}")
+            return 0
+        if args.mode == "rpc" and args.no_session:
+            return probe_rpc_models()
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        log(f"[ginno-pi] Ginno model discovery failed: {type(exc).__name__}")
+        return 2
 
     try:
-        reject_mcp(args.extension)
         skill_dirs = collect_skill_dirs(args.skill)
     except (ValueError, OSError) as exc:
         log(f"[ginno-pi] {exc}")
         print(json.dumps({"type": "error", "message": str(exc)}), flush=True)
         return 2
     prompt_cwd = os.getcwd()
-    model_pref = args.model or pi_default_model()
     auto_allow = os.environ.get("GINNO_PI_AUTO_ALLOW", "1") != "0"
-    emitter = PiEmitter(args.session, os.urandom(16).hex())
+    emitter = PiEmitter(args.session)
 
+    mcp_servers: list[MCPServerRef] = []
     try:
+        for ext in args.extension:
+            mcp_servers.extend(parse_mcp_extension(ext))
+        if len(mcp_servers) > 8:
+            raise ValueError(f"Multica dispatched {len(mcp_servers)} MCP servers; Ginno session MCP supports at most 8")
         if args.mode == "rpc":
+            model_pref = resolve_model(args.model, args.provider)
+            if mcp_servers:
+                require_session_mcp_support()
             if skill_dirs:
                 require_skill_paths_support()
             folder_id = mount_cwd_folder(prompt_cwd)
             if not folder_id:
                 raise ValueError("task cwd mount failed; task stopped")
             rc = asyncio.run(rpc_loop(emitter, model_pref, auto_allow, folder_id,
-                                      skill_dirs))
+                                      skill_dirs, mcp_servers))
         else:
             # Legacy daemon leaves stdin open while passing the prompt in argv.
             # Do not wait for EOF in that case (or read interactively from a TTY).
@@ -388,8 +664,10 @@ def main() -> int:
             )
             if not prompt.strip():
                 emitter.emit({"type": "error", "message": "ginno-pi prompt must not be empty"})
-                emitter.close()
                 return 1
+            model_pref = resolve_model(args.model, args.provider)
+            if mcp_servers:
+                require_session_mcp_support()
             # 挂载任务 cwd 为主上下文目录(仅在真的有任务要跑时注册)。
             if skill_dirs:
                 require_skill_paths_support()
@@ -397,7 +675,7 @@ def main() -> int:
             if not folder_id:
                 raise ValueError("task cwd mount failed; task stopped")
             rc = asyncio.run(run_turn(prompt, emitter, model_pref, auto_allow,
-                                      folder_id=folder_id, skill_dirs=skill_dirs))
+                                      folder_id=folder_id, skill_dirs=skill_dirs, mcp_servers=mcp_servers))
     except Exception as exc:
         log(f"[ginno-pi] {exc}")
         emitter.emit({"type": "error", "message": str(exc)})

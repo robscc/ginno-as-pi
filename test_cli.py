@@ -23,7 +23,7 @@ class CliInputTests(unittest.TestCase):
             'run_turn': turn,
             'reject_mcp': lambda paths: None,
             'require_skill_paths_support': lambda: None,
-            'pi_default_model': lambda: None,
+            'model_catalog': lambda: ([], None),
             'collect_skill_dirs': lambda paths: self.skill_dirs,
             'mount_cwd_folder': lambda cwd: self.mounted.append(cwd) or 'folder-test-id',
         }), patch('sys.argv', ['ginno-pi', *argv]), patch('sys.stdin', stdin), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
