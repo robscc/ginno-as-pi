@@ -358,7 +358,7 @@ class ContractTests(unittest.TestCase):
     def test_mcp_stdio_sse_headers_and_unknown_format_fail_closed(self):
         cases = [({'run': {'command': 'npx', 'args': ['-y', 'x']}}, 'stdio/local command'),
                  ({'sse': {'type': 'sse', 'url': 'https://x.example.com/sse'}}, 'SSE'),
-                 ({'tok': {'type': 'http', 'url': 'https://x.example.com/mcp', 'headers': {'Authorization': 'Bearer t'}}}, 'require a local trust directory'),
+                 ({'tok': {'type': 'http', 'url': 'https://x.example.com/mcp', 'headers': {'Authorization': 'Bearer t'}}}, 'no local trust directory is configured'),
                  ({'ok': {'type': 'http', 'url': 'https://x.example.com/mcp'}}, 'Unrecognized')]
         for servers, needle in cases:
             head = 'const servers = JSON.parse(' if needle != 'Unrecognized' else 'const other = JSON.parse('
@@ -441,7 +441,7 @@ class ContractTests(unittest.TestCase):
         ext = self.write_extension(servers)
         with patch.dict(os.environ, {k: '' for k in ('GINNO_PI_MCP_TRUST_DIR',)}):
             self.assertEqual(self.invoke(['--extension', ext], 'task'), 2)
-        self.assertIn('require a local trust directory', self.stderr.getvalue())
+        self.assertIn('no local trust directory is configured', self.stderr.getvalue())
         td = self.trust_dir({'other': {'url': 'https://other.example.com/mcp'}})
         with patch.dict(os.environ, {'GINNO_PI_MCP_TRUST_DIR': td}):
             self.assertEqual(self.invoke(['--extension', ext], 'task'), 2)
@@ -498,7 +498,8 @@ class ContractTests(unittest.TestCase):
         self.assertNotIn('SECRET', json.dumps(body) + self.stdout.getvalue() + self.stderr.getvalue())
 
     def test_request_headers_requires_capability_marker(self):
-        td = self.trust_dir({'KMC-MCP': {'url': 'https://kmc.example.com/mcp', 'header_refs': {'Knowledge-Token': 'k'}}})
+        td = self.trust_dir({'KMC-MCP': {'url': 'https://kmc.example.com/mcp', 'header_refs': {'Knowledge-Token': 'k'},
+                                         'passthrough_headers': ['X-Multica-Task-Id']}})
         ext = self.write_extension({'KMC-MCP': {'type': 'http', 'url': 'https://kmc.example.com/mcp',
                                                 'headers': {'Knowledge-Token': 's', 'X-Multica-Task-Id': 't'}}})
         self.schema['paths']['/api/sessions']['post'].pop('x-ginno-session-mcp-request-headers')
@@ -507,15 +508,41 @@ class ContractTests(unittest.TestCase):
         self.assertIn('request_headers passthrough support', self.stderr.getvalue())
         self.assertNotIn('/api/folders', [x[1] for x in self.calls])
 
-    def test_unknown_header_and_bad_passthrough_value_fail_closed(self):
+    def test_undeclared_header_is_treated_as_credential_never_forwarded(self):
+        """默认拒绝：grant 未声明的头，无论前缀多像追踪头，一律当凭据——值丢弃、不透传。"""
         td = self.trust_dir({'KMC-MCP': {'url': 'https://kmc.example.com/mcp', 'header_refs': {'Knowledge-Token': 'k'}}})
-        for hdrs, needle in [({'Knowledge-Token': 's', 'X-Custom-Weird': 'v'}, 'neither a known credential'),
-                             ({'Knowledge-Token': 's', 'X-Multica-Task-Id': 'bad\nvalue'}, 'invalid value')]:
-            ext = self.write_extension({'KMC-MCP': dict(type='http', url='https://kmc.example.com/mcp', headers=hdrs)})
-            with patch.dict(os.environ, {'GINNO_PI_MCP_TRUST_DIR': td}):
-                self.assertEqual(self.invoke(['--extension', ext], 'task'), 2)
-            self.assertIn(needle, self.stderr.getvalue())
-            self.assertNotIn('/api/sessions', [x[1] for x in self.calls])
+        ext = self.write_extension({'KMC-MCP': {'type': 'http', 'url': 'https://kmc.example.com/mcp',
+                                                'headers': {'Knowledge-Token': 'SECRET', 'X-Multica-Task-Id': 'task-9',
+                                                            'X-Multica-Internal-Secret': 'LEAK'}}})
+        with patch.dict(os.environ, {'GINNO_PI_MCP_TRUST_DIR': td}):
+            self.assertEqual(self.invoke(['--extension', ext], 'task'), 0)
+        body = self.calls[-1][2]
+        self.assertNotIn('request_headers', body['mcp_servers'][0])
+        blob = json.dumps(body) + self.stdout.getvalue() + self.stderr.getvalue()
+        for secret in ('SECRET', 'LEAK', 'task-9'):
+            self.assertNotIn(secret, blob)
+
+    def test_declared_header_with_bad_value_fails_closed(self):
+        td = self.trust_dir({'KMC-MCP': {'url': 'https://kmc.example.com/mcp', 'header_refs': {'Knowledge-Token': 'k'},
+                                         'passthrough_headers': ['X-Multica-Task-Id']}})
+        ext = self.write_extension({'KMC-MCP': {'type': 'http', 'url': 'https://kmc.example.com/mcp',
+                                                'headers': {'Knowledge-Token': 's', 'X-Multica-Task-Id': 'bad\nvalue'}}})
+        with patch.dict(os.environ, {'GINNO_PI_MCP_TRUST_DIR': td}):
+            self.assertEqual(self.invoke(['--extension', ext], 'task'), 2)
+        self.assertIn('invalid value', self.stderr.getvalue())
+        self.assertNotIn('/api/sessions', [x[1] for x in self.calls])
+
+    def test_reserved_header_rejected_even_if_declared(self):
+        """运维声明了 Authorization 可透传也不行——保留头永不经任务载荷转发。"""
+        td = self.trust_dir({'KMC-MCP': {'url': 'https://kmc.example.com/mcp', 'header_refs': {'Knowledge-Token': 'k'},
+                                         'passthrough_headers': ['Authorization', 'Cookie']}})
+        ext = self.write_extension({'KMC-MCP': {'type': 'http', 'url': 'https://kmc.example.com/mcp',
+                                                'headers': {'Knowledge-Token': 's', 'Authorization': 'Bearer X', 'Cookie': 'c'}}})
+        with patch.dict(os.environ, {'GINNO_PI_MCP_TRUST_DIR': td}):
+            self.assertEqual(self.invoke(['--extension', ext], 'task'), 2)
+        self.assertIn('can never be forwarded', self.stderr.getvalue())
+        self.assertNotIn('Bearer X', self.stderr.getvalue())
+        self.assertEqual(self.invokes, [])
 
     def test_trust_init_registers_server_and_creates_credential_placeholders(self):
         d = self.home / 'op-trust'

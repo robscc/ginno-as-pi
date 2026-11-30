@@ -92,11 +92,17 @@ class MCPServerRef:
     Ginno 会话信任目录按 (name, url) 查授权并从本机凭据文件读取。
     """
     def __init__(self, name: str, url: str, transport: str = "streamable-http",
-                 auth_headers: tuple[str, ...] = (), passthrough: dict[str, str] | None = None):
+                 auth_headers: tuple[str, ...] = (), passthrough: dict[str, str] | None = None,
+                 raw_headers: dict | None = None):
         self.name, self.url, self.transport = name, url, transport
         self.auth_headers = tuple(sorted(auth_headers))
         self.passthrough = {k.lower(): v for k, v in (passthrough or {}).items()}
         self.auth_configured = False
+        # 解析时的原始头，仅供 authorize_servers 分类一次；分类后立即清空
+        self._raw_headers = dict(raw_headers or {})
+
+    def drop_raw_headers(self) -> None:
+        self._raw_headers = {}
 
     def body(self) -> dict:
         out = {"name": self.name, "transport": self.transport, "url": self.url}
@@ -137,28 +143,20 @@ def parse_mcp_extension(path: str) -> list[MCPServerRef]:
     return [mcp_server_ref(name, cfg) for name, cfg in servers.items()]
 
 
-# 凭据类头：值由 Ginno 从信任目录读取，shim 永不转发
-_CREDENTIAL_HEADERS = {"authorization", "proxy-authorization", "cookie", "x-api-key",
-                      "api-key", "knowledge-token", "x-token", "token"}
-# 允许透传的头名前缀（必须在 grant 的 passthrough_headers 内逐个声明）
-_PASSTHROUGH_PREFIXES = ("x-multica-", "x-task-", "traceparent", "tracestate", "x-request-id", "x-trace-id")
+# 不再有内置"什么算凭据/什么算透传"的名单。规则只有一条：
+#   grant.passthrough_headers 显式声明的头名 → 透传（值做格式校验）
+#   其余任何头 → 一律当作凭据：值在此丢弃，只记键名，由 Ginno 从信任目录读取
+# "能不能透传"完全由本机运维在信任目录里决定，平台命名习惯不参与判断。
+
+_FORBIDDEN_PASSTHROUGH = {"authorization", "proxy-authorization", "cookie", "host", "origin",
+                          "connection", "transfer-encoding", "accept", "upgrade", "te", "trailer",
+                          "expect"}
 
 
-def classify_headers(name: str, headers: dict) -> tuple[tuple[str, ...], dict[str, str]]:
-    auth, passthrough = [], {}
-    for k, v in headers.items():
-        lk = k.lower()
-        if lk in _CREDENTIAL_HEADERS or lk.startswith(("x-auth", "x-secret", "x-api")):
-            auth.append(k)
-        elif lk.startswith(_PASSTHROUGH_PREFIXES):
-            if not isinstance(v, str) or not v or len(v) > 512 or any(ord(c) < 0x20 or ord(c) > 0x7e for c in v):
-                raise ValueError(f"MCP server {name!r}: header {k!r} has invalid value")
-            passthrough[k] = v
-        else:
-            raise ValueError(
-                f"MCP server {name!r}: header {k!r} is neither a known credential header nor an "
-                f"allowed passthrough header; credential values are never forwarded by ginno-pi")
-    return tuple(auth), passthrough
+def _check_passthrough_value(name: str, key: str, value) -> str:
+    if not isinstance(value, str) or not value or len(value) > 512 or any(ord(c) < 0x20 or ord(c) > 0x7e for c in value):
+        raise ValueError(f"MCP server {name!r}: passthrough header {key!r} has invalid value")
+    return value
 
 
 def mcp_server_ref(name: str, cfg: dict) -> MCPServerRef:
@@ -170,10 +168,11 @@ def mcp_server_ref(name: str, cfg: dict) -> MCPServerRef:
         if not isinstance(url, str) or not url:
             raise ValueError(f"MCP server {name!r}: missing url")
         headers = cfg.get("headers") or {}
-        if not isinstance(headers, dict):
+        if not isinstance(headers, dict) or any(not isinstance(k, str) for k in headers):
             raise ValueError(f"MCP server {name!r}: malformed headers")
-        auth, passthrough = classify_headers(name, headers)
-        return MCPServerRef(name, url, "streamable-http", auth, passthrough)
+        # 原始值只留在本次调用的局部变量里；分类（透传 vs 凭据）在 authorize_servers
+        # 读到 grant 之后进行。凭据值从那一刻起不存在于任何对象。
+        return MCPServerRef(name, url, "streamable-http", tuple(headers.keys()), raw_headers=headers)
     if kind == "sse":
         raise ValueError(f"MCP server {name!r}: SSE transport is not supported by Ginno session MCP (use Streamable HTTP)")
     raise ValueError(
@@ -237,7 +236,7 @@ def trust_init(entries: list[str], passthrough: list[str], auth_header: str = "A
             "\n  ".join(str(creds / r) for n in created for r in doc["servers"][n]["header_refs"].values()))
 
 
-def _trusted_urls(trust_dir: str) -> dict[str, str]:
+def _trusted_grants(trust_dir: str) -> dict[str, dict]:
     f = Path(trust_dir) / "session-trust.json"
     if not f.is_file():
         return {}
@@ -249,34 +248,57 @@ def _trusted_urls(trust_dir: str) -> dict[str, str]:
     out = {}
     for name, grant in (grants or {}).items():
         if isinstance(grant, dict) and isinstance(grant.get("url"), str):
-            out[name] = grant["url"]
+            out[name] = grant
     return out
 
 
 def authorize_servers(servers: list[MCPServerRef]) -> str | None:
-    """有认证头的 server 必须在信任目录里按 (name, url) 预登记；返回要传给 runtime 的 mcp_trust_dir。"""
-    need_auth = [r for r in servers if r.auth_headers]
+    """按信任目录的 grant 裁决每个头：passthrough_headers 声明的透传，其余当凭据（值丢弃）。
+
+    返回要传给 runtime 的 mcp_trust_dir；没有任何 header 且无信任目录时返回 None。
+    """
     trust_dir = resolve_trust_dir()
-    if need_auth and not trust_dir:
-        names = ", ".join(f"{r.name} ({', '.join(r.auth_headers)})" for r in need_auth)
-        raise ValueError(
-            f"MCP servers with inline credentials require a local trust directory: {names}. "
-            f"Set {TRUST_DIR_ENV} to an operator-allowlisted directory (see Ginno docs/session-mcp-api.md) "
-            f"and register the server's name+URL there; the task payload's token values are never forwarded")
-    if not trust_dir:
-        return None
-    if need_auth:
-        trusted = _trusted_urls(trust_dir)
-        missing = [f"{r.name} (url={r.url}, headers={', '.join(r.auth_headers)})"
-                   for r in need_auth if trusted.get(r.name) != r.url]
-        if missing:
-            raise ValueError(
-                "MCP servers not registered in the local trust directory "
-                f"{trust_dir}/session-trust.json: " + "; ".join(missing)
-                + " — register name+url and put the credential under session-credentials/, then retry")
+    grants = _trusted_grants(trust_dir) if trust_dir else {}
+    problems = []
     for r in servers:
-        r.auth_configured = bool(r.auth_headers)
-    return trust_dir
+        if not r._raw_headers:
+            continue
+        grant = grants.get(r.name)
+        if grant is None or grant.get("url") != r.url:
+            problems.append(f"{r.name} (url={r.url}, headers={', '.join(sorted(r._raw_headers))})")
+            r.drop_raw_headers()
+            continue
+        allowed = {h.lower() for h in (grant.get("passthrough_headers") or [])}
+        auth_keys, passthrough = [], {}
+        for k, v in r._raw_headers.items():
+            lk = k.lower()
+            if lk in allowed:
+                if lk in _FORBIDDEN_PASSTHROUGH or lk.startswith(("content-", "mcp-", "sec-", "proxy-")):
+                    # 运维声明了也不行：保留头绝不经任务载荷转发
+                    raise ValueError(
+                        f"MCP server {r.name!r}: header {k!r} is a reserved/credential header and can never be "
+                        f"forwarded via request_headers, even if declared in passthrough_headers")
+                passthrough[lk] = _check_passthrough_value(r.name, k, v)
+            else:
+                auth_keys.append(k)
+        r.auth_headers = tuple(sorted(auth_keys))
+        r.passthrough = passthrough
+        r.auth_configured = bool(auth_keys)
+        r.drop_raw_headers()
+    if problems:
+        if not trust_dir:
+            raise ValueError(
+                "MCP servers carry headers but no local trust directory is configured: "
+                + "; ".join(problems)
+                + f". Set {TRUST_DIR_ENV} to an operator-allowlisted directory and register each "
+                  f"server's name+URL there (declare non-credential headers in passthrough_headers); "
+                  f"header values from the task payload are never forwarded")
+        raise ValueError(
+            "MCP servers not registered in the local trust directory "
+            f"{trust_dir}/session-trust.json (name+url must match exactly): " + "; ".join(problems)
+            + " — register the server, declare passthrough headers, put credentials under "
+              "session-credentials/, then retry")
+    return trust_dir if (trust_dir and (servers or grants)) else None
 
 
 def require_session_mcp_support(needs_trust_dir: bool = False,
