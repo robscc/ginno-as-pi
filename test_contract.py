@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 def openapi(properties=None):
     return {
-        'paths': {'/api/sessions': {'post': {'x-ginno-session-mcp': 1, 'x-ginno-session-mcp-trust-dir': 1, 'requestBody': {'content': {
+        'paths': {'/api/sessions': {'post': {'x-ginno-session-mcp': 1, 'x-ginno-session-mcp-trust-dir': 1, 'x-ginno-session-mcp-request-headers': 1, 'requestBody': {'content': {
             'application/json': {'schema': {'$ref': '#/components/schemas/CreateSessionRequest'}}
         }}}}},
         'components': {'schemas': {'CreateSessionRequest': {'type': 'object', 'properties':
@@ -484,6 +484,52 @@ class ContractTests(unittest.TestCase):
         with patch.dict(os.environ, {k: '' for k in ('GINNO_PI_MCP_TRUST_DIR',)}):
             self.assertEqual(self.invoke(['--extension', ext], 'task'), 0)
         self.assertNotIn('mcp_trust_dir', self.calls[-1][2])
+
+    def test_multica_tracking_header_goes_to_request_headers_token_to_trust_dir(self):
+        td = self.trust_dir({'KMC-MCP': {'url': 'https://kmc.example.com/mcp', 'header_refs': {'Knowledge-Token': 'kmc-auth'},
+                                         'passthrough_headers': ['X-Multica-Task-Id']}})
+        ext = self.write_extension({'KMC-MCP': {'type': 'http', 'url': 'https://kmc.example.com/mcp',
+                                                'headers': {'Knowledge-Token': 'SECRET', 'X-Multica-Task-Id': 'task-123'}}})
+        with patch.dict(os.environ, {'GINNO_PI_MCP_TRUST_DIR': td}):
+            self.assertEqual(self.invoke(['--extension', ext], 'task'), 0)
+        body = self.calls[-1][2]
+        self.assertEqual(body['mcp_trust_dir'], td)
+        self.assertEqual(body['mcp_servers'][0]['request_headers'], {'x-multica-task-id': 'task-123'})
+        self.assertNotIn('SECRET', json.dumps(body) + self.stdout.getvalue() + self.stderr.getvalue())
+
+    def test_request_headers_requires_capability_marker(self):
+        td = self.trust_dir({'KMC-MCP': {'url': 'https://kmc.example.com/mcp', 'header_refs': {'Knowledge-Token': 'k'}}})
+        ext = self.write_extension({'KMC-MCP': {'type': 'http', 'url': 'https://kmc.example.com/mcp',
+                                                'headers': {'Knowledge-Token': 's', 'X-Multica-Task-Id': 't'}}})
+        self.schema['paths']['/api/sessions']['post'].pop('x-ginno-session-mcp-request-headers')
+        with patch.dict(os.environ, {'GINNO_PI_MCP_TRUST_DIR': td}):
+            self.assertEqual(self.invoke(['--extension', ext], 'task'), 2)
+        self.assertIn('request_headers passthrough support', self.stderr.getvalue())
+        self.assertNotIn('/api/folders', [x[1] for x in self.calls])
+
+    def test_unknown_header_and_bad_passthrough_value_fail_closed(self):
+        td = self.trust_dir({'KMC-MCP': {'url': 'https://kmc.example.com/mcp', 'header_refs': {'Knowledge-Token': 'k'}}})
+        for hdrs, needle in [({'Knowledge-Token': 's', 'X-Custom-Weird': 'v'}, 'neither a known credential'),
+                             ({'Knowledge-Token': 's', 'X-Multica-Task-Id': 'bad\nvalue'}, 'invalid value')]:
+            ext = self.write_extension({'KMC-MCP': dict(type='http', url='https://kmc.example.com/mcp', headers=hdrs)})
+            with patch.dict(os.environ, {'GINNO_PI_MCP_TRUST_DIR': td}):
+                self.assertEqual(self.invoke(['--extension', ext], 'task'), 2)
+            self.assertIn(needle, self.stderr.getvalue())
+            self.assertNotIn('/api/sessions', [x[1] for x in self.calls])
+
+    def test_trust_init_registers_server_and_creates_credential_placeholders(self):
+        d = self.home / 'op-trust'
+        with patch.dict(os.environ, {'GINNO_PI_MCP_TRUST_DIR': str(d)}):
+            code = 0
+            ns = self.main.__globals__
+            out = ns['trust_init'](['KMC-MCP=https://kmc.example.com/mcp'], ['X-Multica-Task-Id'])
+        doc = json.loads((d / 'session-trust.json').read_text())
+        self.assertEqual(doc['servers']['KMC-MCP']['url'], 'https://kmc.example.com/mcp')
+        self.assertEqual(doc['servers']['KMC-MCP']['passthrough_headers'], ['X-Multica-Task-Id'])
+        cred = d / 'session-credentials' / doc['servers']['KMC-MCP']['header_refs']['Authorization']
+        self.assertTrue(cred.exists())
+        self.assertEqual(oct(cred.stat().st_mode & 0o777), '0o600')
+        self.assertIn(str(cred), out)
 
     def test_sf_split_model_flags_with_local_pi_mcp_file(self):
         config = self.home / 'mcp.json'

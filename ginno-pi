@@ -92,15 +92,20 @@ class MCPServerRef:
     Ginno 会话信任目录按 (name, url) 查授权并从本机凭据文件读取。
     """
     def __init__(self, name: str, url: str, transport: str = "streamable-http",
-                 auth_headers: tuple[str, ...] = ()):
+                 auth_headers: tuple[str, ...] = (), passthrough: dict[str, str] | None = None):
         self.name, self.url, self.transport = name, url, transport
         self.auth_headers = tuple(sorted(auth_headers))
+        self.passthrough = {k.lower(): v for k, v in (passthrough or {}).items()}
         self.auth_configured = False
 
     def body(self) -> dict:
-        return {"name": self.name, "transport": self.transport, "url": self.url}
+        out = {"name": self.name, "transport": self.transport, "url": self.url}
+        if self.passthrough:
+            out["request_headers"] = dict(self.passthrough)
+        return out
 
     def signature(self) -> list:
+        # 透传头按任务变化（如 X-Multica-Task-Id），不参与续接一致性比对
         return [self.name, self.transport, self.url]
 
 
@@ -132,6 +137,30 @@ def parse_mcp_extension(path: str) -> list[MCPServerRef]:
     return [mcp_server_ref(name, cfg) for name, cfg in servers.items()]
 
 
+# 凭据类头：值由 Ginno 从信任目录读取，shim 永不转发
+_CREDENTIAL_HEADERS = {"authorization", "proxy-authorization", "cookie", "x-api-key",
+                      "api-key", "knowledge-token", "x-token", "token"}
+# 允许透传的头名前缀（必须在 grant 的 passthrough_headers 内逐个声明）
+_PASSTHROUGH_PREFIXES = ("x-multica-", "x-task-", "traceparent", "tracestate", "x-request-id", "x-trace-id")
+
+
+def classify_headers(name: str, headers: dict) -> tuple[tuple[str, ...], dict[str, str]]:
+    auth, passthrough = [], {}
+    for k, v in headers.items():
+        lk = k.lower()
+        if lk in _CREDENTIAL_HEADERS or lk.startswith(("x-auth", "x-secret", "x-api")):
+            auth.append(k)
+        elif lk.startswith(_PASSTHROUGH_PREFIXES):
+            if not isinstance(v, str) or not v or len(v) > 512 or any(ord(c) < 0x20 or ord(c) > 0x7e for c in v):
+                raise ValueError(f"MCP server {name!r}: header {k!r} has invalid value")
+            passthrough[k] = v
+        else:
+            raise ValueError(
+                f"MCP server {name!r}: header {k!r} is neither a known credential header nor an "
+                f"allowed passthrough header; credential values are never forwarded by ginno-pi")
+    return tuple(auth), passthrough
+
+
 def mcp_server_ref(name: str, cfg: dict) -> MCPServerRef:
     if not isinstance(cfg, dict):
         raise ValueError(f"MCP server {name!r}: unsupported configuration shape")
@@ -143,7 +172,8 @@ def mcp_server_ref(name: str, cfg: dict) -> MCPServerRef:
         headers = cfg.get("headers") or {}
         if not isinstance(headers, dict):
             raise ValueError(f"MCP server {name!r}: malformed headers")
-        return MCPServerRef(name, url, "streamable-http", tuple(headers.keys()))
+        auth, passthrough = classify_headers(name, headers)
+        return MCPServerRef(name, url, "streamable-http", auth, passthrough)
     if kind == "sse":
         raise ValueError(f"MCP server {name!r}: SSE transport is not supported by Ginno session MCP (use Streamable HTTP)")
     raise ValueError(
@@ -167,6 +197,44 @@ def resolve_trust_dir() -> str | None:
     if not real.is_dir():
         raise ValueError(f"{TRUST_DIR_ENV} is not an existing directory: {raw}")
     return str(real)
+
+
+def trust_init(entries: list[str], passthrough: list[str], auth_header: str = "Authorization") -> str:
+    """运维子命令：登记 server 到信任目录。只写 grant 与凭据占位文件名，令牌值由人手写入。"""
+    trust_dir = os.environ.get(TRUST_DIR_ENV, "").strip()
+    if not trust_dir:
+        raise ValueError(f"{TRUST_DIR_ENV} must be set to the operator trust directory")
+    d = Path(trust_dir).expanduser()
+    d.mkdir(parents=True, exist_ok=True)
+    creds = d / "session-credentials"
+    creds.mkdir(exist_ok=True)
+    os.chmod(creds, 0o700)
+    f = d / "session-trust.json"
+    doc = json.loads(f.read_text()) if f.exists() else {"servers": {}}
+    created = []
+    for item in entries:
+        if "=" not in item:
+            raise ValueError(f"--trust-init expects NAME=URL, got {item!r}")
+        name, url = item.split("=", 1)
+        name, url = name.strip(), url.strip()
+        if not name or not url.startswith(("http://", "https://")):
+            raise ValueError(f"--trust-init invalid entry {item!r}")
+        grant = doc["servers"].get(name, {})
+        ref = grant.get("header_refs") or {auth_header: f"{name.lower().replace('-', '_')}-auth"}
+        for hdr in ref:
+            path = creds / ref[hdr]
+            if not path.exists():
+                path.write_text("")
+                os.chmod(path, 0o600)
+        grant.update(url=url, header_refs=ref)
+        if passthrough:
+            grant["passthrough_headers"] = sorted(set(passthrough))
+        doc["servers"][name] = grant
+        created.append(name)
+    f.write_text(json.dumps(doc, indent=2, ensure_ascii=False))
+    return (f"registered {', '.join(created)} in {f}\n"
+            f"credential files (write tokens with chmod 600):\n  " +
+            "\n  ".join(str(creds / r) for n in created for r in doc["servers"][n]["header_refs"].values()))
 
 
 def _trusted_urls(trust_dir: str) -> dict[str, str]:
@@ -211,7 +279,8 @@ def authorize_servers(servers: list[MCPServerRef]) -> str | None:
     return trust_dir
 
 
-def require_session_mcp_support(needs_trust_dir: bool = False) -> None:
+def require_session_mcp_support(needs_trust_dir: bool = False,
+                                needs_request_headers: bool = False) -> None:
     """OpenAPI 能力探测：x-ginno-session-mcp 必须为 1，否则旧 runtime 会静默忽略 mcp_servers。"""
     spec = http_json("/openapi.json")
     op = spec["paths"]["/api/sessions"]["post"]
@@ -223,6 +292,11 @@ def require_session_mcp_support(needs_trust_dir: bool = False) -> None:
         raise ValueError(
             "Ginno runtime does not advertise mcp_trust_dir support (x-ginno-session-mcp-trust-dir != 1); "
             "authenticated MCP servers cannot be attached — upgrade the runtime")
+    if needs_request_headers and op.get("x-ginno-session-mcp-request-headers") != 1:
+        raise ValueError(
+            "Ginno runtime does not advertise request_headers passthrough support "
+            "(x-ginno-session-mcp-request-headers != 1); Multica task-tracking headers cannot be "
+            "forwarded — upgrade the runtime")
 
 
 def verify_session_mcp(sess: dict, requested: list[MCPServerRef]) -> None:
@@ -687,6 +761,13 @@ def main() -> int:
     for flag in ("--no-skills", "--no-prompt-templates", "--no-context-files"):
         ap.add_argument(flag, action="store_true")
     ap.add_argument("--version", action="store_true")
+    ap.add_argument("--trust-init-auth-header", default="Authorization",
+                    help="配合 --trust-init：凭据头名（如 Knowledge-Token），默认 Authorization")
+    ap.add_argument("--trust-init", metavar="NAME=URL", action="append", default=[],
+                    help="运维：在 GINNO_PI_MCP_TRUST_DIR 下登记 MCP server（按 name=url），"
+                         "生成 session-trust.json 与凭据占位；需随后手工写入令牌文件")
+    ap.add_argument("--trust-init-passthrough", metavar="HEADER", action="append", default=[],
+                    help="配合 --trust-init：声明允许透传的头名（如 X-Multica-Task-Id）")
     ap.add_argument("rest", nargs="*")
     # Unknown options must fail: their values must never become task text.
     args = ap.parse_args()
@@ -695,6 +776,14 @@ def main() -> int:
     if args.version:
         print(VERSION)
         return 0
+
+    if args.trust_init:
+        try:
+            print(trust_init(args.trust_init, args.trust_init_passthrough, args.trust_init_auth_header))
+            return 0
+        except (OSError, ValueError) as exc:
+            log(f"[ginno-pi] {exc}")
+            return 2
 
     try:
         if args.list_models:
@@ -725,10 +814,12 @@ def main() -> int:
         if len(mcp_servers) > 8:
             raise ValueError(f"Multica dispatched {len(mcp_servers)} MCP servers; Ginno session MCP supports at most 8")
         trust_dir: str | None = authorize_servers(mcp_servers) if mcp_servers else None
+        needs_request_headers = any(r.passthrough for r in mcp_servers)
         if args.mode == "rpc":
             model_pref = resolve_model(args.model, args.provider)
             if mcp_servers:
-                require_session_mcp_support(needs_trust_dir=bool(trust_dir))
+                require_session_mcp_support(needs_trust_dir=bool(trust_dir),
+                                            needs_request_headers=needs_request_headers)
             if skill_dirs:
                 require_skill_paths_support()
             folder_id = mount_cwd_folder(prompt_cwd)
@@ -747,7 +838,8 @@ def main() -> int:
                 return 1
             model_pref = resolve_model(args.model, args.provider)
             if mcp_servers:
-                require_session_mcp_support(needs_trust_dir=bool(trust_dir))
+                require_session_mcp_support(needs_trust_dir=bool(trust_dir),
+                                            needs_request_headers=needs_request_headers)
             # 挂载任务 cwd 为主上下文目录(仅在真的有任务要跑时注册)。
             if skill_dirs:
                 require_skill_paths_support()
