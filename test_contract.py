@@ -10,13 +10,14 @@ import tempfile
 import types
 import unittest
 import urllib.error
+import urllib.parse
 from pathlib import Path
 from unittest.mock import patch
 
 
 def openapi(properties=None):
     return {
-        'paths': {'/api/sessions': {'post': {'x-ginno-session-mcp': 1, 'requestBody': {'content': {
+        'paths': {'/api/sessions': {'post': {'x-ginno-session-mcp': 1, 'x-ginno-session-mcp-trust-dir': 1, 'requestBody': {'content': {
             'application/json': {'schema': {'$ref': '#/components/schemas/CreateSessionRequest'}}
         }}}}},
         'components': {'schemas': {'CreateSessionRequest': {'type': 'object', 'properties':
@@ -106,7 +107,7 @@ class ContractTests(unittest.TestCase):
                 result['skill_dirs'] = body.get('skill_paths', [])
             result['mcp'] = self.mcp_result(body.get('mcp_servers') or [])
             self.session = result
-        elif path == '/api/sessions/session-42/mcp':
+        elif path.startswith('/api/sessions/session-42/mcp'):
             if self.session is None:
                 raise urllib.error.HTTPError(url, 404, 'not found', {}, io.BytesIO())
             result = self.session['mcp']
@@ -357,7 +358,7 @@ class ContractTests(unittest.TestCase):
     def test_mcp_stdio_sse_headers_and_unknown_format_fail_closed(self):
         cases = [({'run': {'command': 'npx', 'args': ['-y', 'x']}}, 'stdio/local command'),
                  ({'sse': {'type': 'sse', 'url': 'https://x.example.com/sse'}}, 'SSE'),
-                 ({'tok': {'type': 'http', 'url': 'https://x.example.com/mcp', 'headers': {'Authorization': 'Bearer t'}}}, 'inline headers'),
+                 ({'tok': {'type': 'http', 'url': 'https://x.example.com/mcp', 'headers': {'Authorization': 'Bearer t'}}}, 'require a local trust directory'),
                  ({'ok': {'type': 'http', 'url': 'https://x.example.com/mcp'}}, 'Unrecognized')]
         for servers, needle in cases:
             head = 'const servers = JSON.parse(' if needle != 'Unrecognized' else 'const other = JSON.parse('
@@ -415,6 +416,74 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(self.invoke(args + ['--extension', self.write_extension(servers)], 'third'), 2)
         self.assertIn('MCP servers changed', self.stderr.getvalue())
         self.assertEqual(self.invokes, [])
+
+    def trust_dir(self, grants, name='task-1'):
+        d = self.home / 'operator-trust' / name
+        (d / 'session-credentials').mkdir(parents=True)
+        (d / 'session-trust.json').write_text(json.dumps({'servers': grants}))
+        return str(d.resolve())
+
+    def test_auth_server_registered_in_trust_dir_sends_trust_dir_not_token(self):
+        td = self.trust_dir({'kmc': {'url': 'https://kmc.example.com/mcp', 'header_refs': {'Authorization': 'kmc-auth'}}})
+        ext = self.write_extension({'kmc': {'type': 'http', 'url': 'https://kmc.example.com/mcp',
+                                            'headers': {'Authorization': 'Bearer SECRET-TOKEN-VALUE'}}})
+        with patch.dict(os.environ, {'GINNO_PI_MCP_TRUST_DIR': td}):
+            self.assertEqual(self.invoke(['--extension', ext], 'task'), 0)
+        body = self.calls[-1][2]
+        self.assertEqual(body['mcp_trust_dir'], td)
+        self.assertEqual(body['mcp_servers'], [{'name': 'kmc', 'transport': 'streamable-http', 'url': 'https://kmc.example.com/mcp'}])
+        self.assertNotIn('SECRET-TOKEN-VALUE', json.dumps(body) + self.stdout.getvalue() + self.stderr.getvalue())
+        self.assertEqual(self.calls[0][:2], ('GET', '/openapi.json'))
+        self.assertIn('x-ginno-session-mcp-trust-dir', self.schema['paths']['/api/sessions']['post'])
+
+    def test_auth_server_without_trust_dir_env_or_unregistered_fails_closed(self):
+        servers = {'kmc': {'type': 'http', 'url': 'https://kmc.example.com/mcp', 'headers': {'Authorization': 'Bearer S'}}}
+        ext = self.write_extension(servers)
+        with patch.dict(os.environ, {k: '' for k in ('GINNO_PI_MCP_TRUST_DIR',)}):
+            self.assertEqual(self.invoke(['--extension', ext], 'task'), 2)
+        self.assertIn('require a local trust directory', self.stderr.getvalue())
+        td = self.trust_dir({'other': {'url': 'https://other.example.com/mcp'}})
+        with patch.dict(os.environ, {'GINNO_PI_MCP_TRUST_DIR': td}):
+            self.assertEqual(self.invoke(['--extension', ext], 'task'), 2)
+        self.assertIn('not registered in the local trust directory', self.stderr.getvalue())
+        self.assertIn('kmc', self.stderr.getvalue())
+        self.assertEqual(self.calls, [])
+        self.assertNotIn('Bearer S', self.stderr.getvalue())
+
+    def test_trust_dir_requires_capability_marker(self):
+        td = self.trust_dir({'kmc': {'url': 'https://kmc.example.com/mcp'}})
+        ext = self.write_extension({'kmc': {'type': 'http', 'url': 'https://kmc.example.com/mcp', 'headers': {'Authorization': 'x'}}})
+        self.schema['paths']['/api/sessions']['post'].pop('x-ginno-session-mcp-trust-dir')
+        with patch.dict(os.environ, {'GINNO_PI_MCP_TRUST_DIR': td}):
+            self.assertEqual(self.invoke(['--extension', ext], 'task'), 2)
+        self.assertIn('mcp_trust_dir support', self.stderr.getvalue())
+        self.assertNotIn('/api/folders', [x[1] for x in self.calls])
+
+    def test_trust_dir_resume_checks_status_with_dir_and_scope(self):
+        td = self.trust_dir({'kmc': {'url': 'https://kmc.example.com/mcp', 'header_refs': {'Authorization': 'kmc-auth'}}})
+        servers = {'kmc': {'type': 'http', 'url': 'https://kmc.example.com/mcp', 'headers': {'Authorization': 'x'}}}
+        args = ['--session', str(self.home / 'e.jsonl'), '--extension', self.write_extension(servers)]
+        with patch.dict(os.environ, {'GINNO_PI_MCP_TRUST_DIR': td}):
+            self.assertEqual(self.invoke(args, 'first'), 0)
+            self.assertEqual(self.invoke(args, 'second'), 0)
+            status_query = next(x[1] for x in self.calls if x[1].startswith('/api/sessions/session-42/mcp?'))
+            self.assertEqual(urllib.parse.unquote(status_query.split('mcp_trust_dir=', 1)[1]), td)
+            self.assertEqual(len(self.invokes), 2)
+            self.calls.clear(); self.invokes.clear()
+            self.assertEqual(self.invoke(args, 'third'), 0)
+            self.assertEqual(len(self.invokes), 1)
+            other = self.trust_dir({'kmc': {'url': 'https://kmc.example.com/mcp'}}, 'task-2')
+            self.calls.clear(); self.invokes.clear()
+        with patch.dict(os.environ, {'GINNO_PI_MCP_TRUST_DIR': other}):
+            self.assertEqual(self.invoke(args + ['--extension', self.write_extension(servers)], 'fourth'), 2)
+        self.assertIn('cannot resume', self.stderr.getvalue())
+        self.assertEqual(self.invokes, [])
+
+    def test_unauthenticated_servers_work_without_trust_dir_env(self):
+        ext = self.write_extension({'k': {'type': 'http', 'url': 'https://k.example.com/mcp'}})
+        with patch.dict(os.environ, {k: '' for k in ('GINNO_PI_MCP_TRUST_DIR',)}):
+            self.assertEqual(self.invoke(['--extension', ext], 'task'), 0)
+        self.assertNotIn('mcp_trust_dir', self.calls[-1][2])
 
     def test_sf_split_model_flags_with_local_pi_mcp_file(self):
         config = self.home / 'mcp.json'
