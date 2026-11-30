@@ -119,10 +119,16 @@ class ContractTests(unittest.TestCase):
             self.session = result
         elif path == '/api/sessions/session-42/env/verify':
             self.assertEqual(method, 'POST')
-            if body['env_passthrough'] != self.session_env:
-                failure = io.BytesIO(b'{"ok":false,"code":"env_passthrough_mismatch"}')
-                raise urllib.error.HTTPError(url, 422, 'mismatch', {}, failure)
-            result = {'ok': True}
+            # marker 2 语义：整体覆盖并返回 updated；非法键仍 422
+            bad = set(body['env_passthrough']) - set(self.ns['TASK_ENV_KEYS'])
+            if bad:
+                failure = io.BytesIO(b'{"ok":false,"code":"invalid_configuration"}')
+                raise urllib.error.HTTPError(url, 422, 'invalid', {}, failure)
+            updated = sorted(k for k in body['env_passthrough'] if self.session_env.get(k) != body['env_passthrough'][k])
+            self.session_env = dict(body['env_passthrough'])
+            if self.session is not None:
+                self.session['env_passthrough_keys'] = sorted(self.session_env)
+            result = {'ok': True, 'updated': updated}
         elif path.startswith('/api/sessions/session-42/mcp'):
             if self.session is None:
                 raise urllib.error.HTTPError(url, 404, 'not found', {}, io.BytesIO())
@@ -212,31 +218,42 @@ class ContractTests(unittest.TestCase):
 
     def test_task_env_allowlist_and_resume_use_request_body(self):
         args = ['--session', str(self.home / 'pi.jsonl')]
+        verify_path = '/api/sessions/session-42/env/verify'
         task_env = {
             'MULTICA_TASK_ID': 'fixture-task-7f2', 'MULTICA_WORKSPACE_ID': 'fixture-workspace-d2b',
             'MULTICA_AGENT_ID': 'fixture-agent-da5', 'MULTICA_AGENT_NAME': 'Agent name',
             'MULTICA_TASK_SLOT': 'fixture-slot', 'MULTICA_DAEMON_PORT': '8778',
             'MULTICA_SERVER_URL': 'https://example.test',
         }
-        with patch.dict(os.environ, {**task_env, 'MULTICA_EXTRA': 'fixture-not-allowed', 'PATH': '/fixture-only'}):
+        base_env = {**task_env, 'MULTICA_EXTRA': 'fixture-not-allowed', 'PATH': '/fixture-only'}
+        # 首轮：创建会话并带 env（白名单外键 MULTICA_EXTRA 被丢弃）
+        with patch.dict(os.environ, base_env):
             self.assertEqual(self.invoke(args, 'first'), 0)
+            create = next(body for _, path, body in self.calls if path == '/api/sessions')
+            self.assertEqual(create['env_passthrough'], task_env)
+            # 同 chat 续接：verify 传同一字典
             self.assertEqual(self.invoke(args, 'second'), 0)
-        create = next(body for method, path, body in self.calls if path == '/api/sessions')
-        self.assertEqual(create['env_passthrough'], task_env)
-        verify_path = '/api/sessions/session-42/env/verify'
-        self.assertIn(('POST', verify_path, {'env_passthrough': task_env}), self.calls)
-        self.assertEqual([event['message'] for event in self.invokes], ['first', 'second'])
+            self.assertIn(('POST', verify_path, {'env_passthrough': task_env}), self.calls)
+            # 任务键变化：同一会话续接，verify 更新，不新建
+            self.calls.clear(); self.invokes.clear()
+            with patch.dict(os.environ, {'MULTICA_TASK_ID': 'different-task'}):
+                self.assertEqual(self.invoke(args, 'third'), 0)
+            self.assertNotIn('/api/sessions', [p for _, p, _ in self.calls])
+            self.assertIn(('POST', verify_path, {'env_passthrough': {**task_env, 'MULTICA_TASK_ID': 'different-task'}}), self.calls)
+            self.assertEqual([e['message'] for e in self.invokes], ['third'])
         binding = (self.home / 'pi.jsonl.ginno.json').read_text()
         for value in task_env.values():
-            self.assertNotIn(value, binding)
+            self.assertNotIn(value, binding)  # 稳定键只存 sha256 摘要
             self.assertNotIn(value, self.stdout.getvalue())
             self.assertNotIn(value, self.stderr.getvalue())
-        for changes in ({'MULTICA_TASK_ID': 'different-task'}, {}):
-            with patch.dict(os.environ, changes):
-                self.assertEqual(self.invoke(args, 'mismatch'), 2)
-        self.assertIn('[env_passthrough_mismatch]', self.stderr.getvalue())
-        self.assertNotIn('different-task', self.stderr.getvalue())
-        self.assertEqual(len(self.invokes), 2)
+        # 稳定键变化：逻辑上另一个 chat → 新建 Ginno 会话，任务照常跑，Pi 头不变
+        self.calls.clear(); self.invokes.clear()
+        with patch.dict(os.environ, {**base_env, 'MULTICA_WORKSPACE_ID': 'other-workspace'}):
+            self.assertEqual(self.invoke(args, 'fourth'), 0)
+        self.assertEqual(sum(p == '/api/sessions' for _, p, _ in self.calls), 1)
+        self.assertEqual([e['message'] for e in self.invokes], ['fourth'])
+        headers = [json.loads(l) for l in (self.home / 'pi.jsonl').read_text().splitlines() if json.loads(l)['type'] == 'session']
+        self.assertEqual(len(headers), 1)
 
     def test_task_env_missing_capability_and_malformed_value_fail_closed(self):
         self.schema['paths']['/api/sessions']['post'].pop('x-ginno-session-env-passthrough')
@@ -258,15 +275,17 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(self.invokes, [])
         self.assertIn('did not retain the requested task environment', self.stderr.getvalue())
 
-    def test_changed_local_skill_scope_does_not_resume(self):
+    def test_changed_local_skill_scope_starts_new_conversation(self):
         args = ['--session', str(self.home / 'pi.jsonl')]
         self.assertEqual(self.invoke(args, 'first'), 0)
         self.skill()
         self.calls.clear()
         self.invokes.clear()
-        self.assertEqual(self.invoke(args, 'second'), 2)
-        self.assertFalse(any(path.startswith('/api/sessions') for _, path, _ in self.calls))
-        self.assertEqual(self.invokes, [])
+        self.assertEqual(self.invoke(args, 'second'), 0)
+        self.assertEqual(sum(p == '/api/sessions' for _, p, _ in self.calls), 1)
+        self.assertNotIn('/api/sessions/session-42', [p for _, p, _ in self.calls])
+        self.assertEqual([e['message'] for e in self.invokes], ['second'])
+        self.assertIn('starting a new Ginno conversation', self.stderr.getvalue())
 
     def test_same_transcript_lock_rejects_a_second_writer(self):
         transcript = self.home / 'pi.jsonl'
@@ -477,9 +496,11 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(len(self.invokes), 2)
         servers['k']['url'] = 'https://other.example.com/mcp'
         self.calls.clear(); self.invokes.clear()
-        self.assertEqual(self.invoke(args + ['--extension', self.write_extension(servers)], 'third'), 2)
-        self.assertIn('MCP servers changed', self.stderr.getvalue())
-        self.assertEqual(self.invokes, [])
+        # MCP 配置变化 → 另一个上下文：新建 Ginno 会话，任务照常跑
+        self.assertEqual(self.invoke(args + ['--extension', self.write_extension(servers)], 'third'), 0)
+        self.assertEqual(sum(p == '/api/sessions' for _, p, _ in self.calls), 1)
+        self.assertEqual([e['message'] for e in self.invokes], ['third'])
+        self.assertIn('starting a new Ginno conversation', self.stderr.getvalue())
 
     def trust_dir(self, grants, name='task-1'):
         d = self.home / 'operator-trust' / name
@@ -539,9 +560,9 @@ class ContractTests(unittest.TestCase):
             other = self.trust_dir({'kmc': {'url': 'https://kmc.example.com/mcp'}}, 'task-2')
             self.calls.clear(); self.invokes.clear()
         with patch.dict(os.environ, {'GINNO_PI_MCP_TRUST_DIR': other}):
-            self.assertEqual(self.invoke(args + ['--extension', self.write_extension(servers)], 'fourth'), 2)
-        self.assertIn('cannot resume', self.stderr.getvalue())
-        self.assertEqual(self.invokes, [])
+            self.assertEqual(self.invoke(args + ['--extension', self.write_extension(servers)], 'fourth'), 0)
+        self.assertEqual(sum(p == '/api/sessions' for _, p, _ in self.calls), 1)
+        self.assertEqual([e['message'] for e in self.invokes], ['fourth'])
 
     def test_unauthenticated_servers_work_without_trust_dir_env(self):
         ext = self.write_extension({'k': {'type': 'http', 'url': 'https://k.example.com/mcp'}})

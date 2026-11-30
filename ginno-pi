@@ -52,6 +52,21 @@ TASK_ENV_KEYS = (
 )
 
 
+# 续接身份校验只看稳定键：同一 chat 内它们不变；TASK_ID/TASK_SLOT 每 message 都变，
+# 由 /env/verify 在续接时更新。稳定键变化 = 逻辑上另一个 chat 的上下文 → 新建会话。
+STABLE_ENV_KEYS = frozenset(k for k in TASK_ENV_KEYS if k not in ("MULTICA_TASK_ID", "MULTICA_TASK_SLOT"))
+
+
+def stable_env_digest(task_env: dict[str, str]) -> str | None:
+    """稳定键的 sha256 摘要——用于续接比对，不把原值写进绑定文件/日志。"""
+    stable = {k: v for k, v in task_env.items() if k in STABLE_ENV_KEYS}
+    if not stable:
+        return None
+    canon = json.dumps(stable, sort_keys=True, ensure_ascii=False)
+    import hashlib
+    return hashlib.sha256(canon.encode()).hexdigest()
+
+
 def task_environment() -> dict[str, str]:
     values = {key: os.environ[key] for key in TASK_ENV_KEYS if key in os.environ}
     for key, value in values.items():
@@ -510,9 +525,13 @@ class PiEmitter:
                         or not header or saved.get("pi_id") != header["id"]):
                     raise ValueError("Pi transcript and Ginno binding do not match; cannot resume")
                 if saved.get("scope") != scope:
-                    raise ValueError("Pi session runtime, working directory, skill paths, or MCP servers changed; cannot resume")
-                self.binding = saved
-            elif header:
+                    # 绑定的是另一个上下文（cwd/技能/MCP/稳定环境变了）→ 不复用旧会话，
+                    # 但保留 Pi session 头，让 daemon 侧的续接日志连续。下面走新建+重绑。
+                    log("[ginno-pi] Bound Ginno session context changed; starting a new Ginno "
+                        "conversation for this Pi session (earlier turns are not imported)")
+                else:
+                    self.binding = saved
+            if self.binding is None and header and not binding_path.exists():
                 log("[ginno-pi] Existing Pi transcript has no Ginno binding; starting a new "
                     "Ginno conversation once. Earlier turns are not imported.")
             self.fh = self.path.open("a", encoding="utf-8")
@@ -654,7 +673,8 @@ async def run_turn(prompt: str, emitter: PiEmitter, model_pref: dict | None,
     task_env = task_env or {}
     scope = {"runtime": BASE.rstrip("/"), "cwd": os.getcwd(), "folder_id": folder_id,
              "skill_dirs": skill_dirs or [], "mcp": [r.signature() for r in mcp_servers or []],
-             "trust_dir": trust_dir}
+             "trust_dir": trust_dir,
+             "env_digest": stable_env_digest(task_env)}
     emitter.start(scope)
     if emitter.binding:
         sid = emitter.binding["ginno_id"]
@@ -668,9 +688,10 @@ async def run_turn(prompt: str, emitter: PiEmitter, model_pref: dict | None,
         if sess.get("id") != sid or not session_context_matches(sess, scope):
             raise ValueError("Bound Ginno session context changed; cannot resume")
         if task_env or sess.get("env_passthrough_keys"):
+            # marker 2 语义：整体覆盖会话的任务环境（TASK_ID/TASK_SLOT 每 message 更新）
             env_path = f"/api/sessions/{urllib.parse.quote(sid, safe='')}/env/verify"
             if http_json(env_path, {"env_passthrough": task_env}).get("ok") is not True:
-                raise ValueError("Bound Ginno session environment could not be verified; cannot resume")
+                raise ValueError("Bound Ginno session task environment could not be updated; cannot resume")
         if mcp_servers:
             q = f"?mcp_trust_dir={urllib.parse.quote(trust_dir, safe='')}" if trust_dir else ""
             status = http_json(f"/api/sessions/{urllib.parse.quote(sid, safe='')}/mcp{q}")
