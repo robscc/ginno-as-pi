@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 def openapi(properties=None):
     return {
-        'paths': {'/api/sessions': {'post': {'x-ginno-session-mcp': 1, 'x-ginno-session-mcp-trust-dir': 1, 'x-ginno-session-mcp-request-headers': 1, 'requestBody': {'content': {
+        'paths': {'/api/sessions': {'post': {'x-ginno-session-mcp': 1, 'x-ginno-session-mcp-trust-dir': 1, 'x-ginno-session-mcp-request-headers': 1, 'x-ginno-session-env-passthrough': 2, 'requestBody': {'content': {
             'application/json': {'schema': {'$ref': '#/components/schemas/CreateSessionRequest'}}
         }}}}},
         'components': {'schemas': {'CreateSessionRequest': {'type': 'object', 'properties':
@@ -51,6 +51,13 @@ class ContractTests(unittest.TestCase):
         self.replace_model = False
         self.mcp_state = 'connected'
         self.mcp_support = True
+        self.session_env = {}
+        self.drop_env = False
+        task_env = patch.dict(os.environ)
+        task_env.start()
+        self.addCleanup(task_env.stop)
+        for name in self.ns['TASK_ENV_KEYS']:
+            os.environ.pop(name, None)
         def mcp_result(requested):
             return {'ok': True, 'version': 1, 'servers': [
                 {'name': r['name'], 'state': self.mcp_state, 'tools': []} for r in requested]}
@@ -106,7 +113,16 @@ class ContractTests(unittest.TestCase):
             if not self.drop_paths:
                 result['skill_dirs'] = body.get('skill_paths', [])
             result['mcp'] = self.mcp_result(body.get('mcp_servers') or [])
+            self.session_env = body.get('env_passthrough') or {}
+            if self.session_env and not self.drop_env:
+                result['env_passthrough_keys'] = sorted(self.session_env)
             self.session = result
+        elif path == '/api/sessions/session-42/env/verify':
+            self.assertEqual(method, 'POST')
+            if body['env_passthrough'] != self.session_env:
+                failure = io.BytesIO(b'{"ok":false,"code":"env_passthrough_mismatch"}')
+                raise urllib.error.HTTPError(url, 422, 'mismatch', {}, failure)
+            result = {'ok': True}
         elif path.startswith('/api/sessions/session-42/mcp'):
             if self.session is None:
                 raise urllib.error.HTTPError(url, 404, 'not found', {}, io.BytesIO())
@@ -193,6 +209,54 @@ class ContractTests(unittest.TestCase):
             self.assertEqual(self.invoke(args, 'second'), 2)
             self.assertNotIn('/api/sessions', [path for _, path, _ in self.calls])
             self.assertEqual(self.invokes, [])
+
+    def test_task_env_allowlist_and_resume_use_request_body(self):
+        args = ['--session', str(self.home / 'pi.jsonl')]
+        task_env = {
+            'MULTICA_TASK_ID': 'fixture-task-7f2', 'MULTICA_WORKSPACE_ID': 'fixture-workspace-d2b',
+            'MULTICA_AGENT_ID': 'fixture-agent-da5', 'MULTICA_AGENT_NAME': 'Agent name',
+            'MULTICA_TASK_SLOT': 'fixture-slot', 'MULTICA_DAEMON_PORT': '8778',
+            'MULTICA_SERVER_URL': 'https://example.test',
+        }
+        with patch.dict(os.environ, {**task_env, 'MULTICA_EXTRA': 'fixture-not-allowed', 'PATH': '/fixture-only'}):
+            self.assertEqual(self.invoke(args, 'first'), 0)
+            self.assertEqual(self.invoke(args, 'second'), 0)
+        create = next(body for method, path, body in self.calls if path == '/api/sessions')
+        self.assertEqual(create['env_passthrough'], task_env)
+        verify_path = '/api/sessions/session-42/env/verify'
+        self.assertIn(('POST', verify_path, {'env_passthrough': task_env}), self.calls)
+        self.assertEqual([event['message'] for event in self.invokes], ['first', 'second'])
+        binding = (self.home / 'pi.jsonl.ginno.json').read_text()
+        for value in task_env.values():
+            self.assertNotIn(value, binding)
+            self.assertNotIn(value, self.stdout.getvalue())
+            self.assertNotIn(value, self.stderr.getvalue())
+        for changes in ({'MULTICA_TASK_ID': 'different-task'}, {}):
+            with patch.dict(os.environ, changes):
+                self.assertEqual(self.invoke(args, 'mismatch'), 2)
+        self.assertIn('[env_passthrough_mismatch]', self.stderr.getvalue())
+        self.assertNotIn('different-task', self.stderr.getvalue())
+        self.assertEqual(len(self.invokes), 2)
+
+    def test_task_env_missing_capability_and_malformed_value_fail_closed(self):
+        self.schema['paths']['/api/sessions']['post'].pop('x-ginno-session-env-passthrough')
+        with patch.dict(os.environ, {'MULTICA_TASK_ID': 'fixture-task-7f2'}):
+            self.assertEqual(self.invoke([], 'task'), 2)
+        self.assertEqual(self.calls, [('GET', '/openapi.json', None)])
+        self.assertIn('needs marker 2', self.stderr.getvalue())
+        self.calls.clear()
+        with patch.dict(os.environ, {'MULTICA_TASK_ID': 'fixture-task-7f2\nbad'}):
+            self.assertEqual(self.invoke([], 'task'), 2)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.invokes, [])
+        self.assertNotIn('fixture-task-7f2', self.stderr.getvalue())
+
+    def test_runtime_dropping_task_env_stops_before_model(self):
+        self.drop_env = True
+        with patch.dict(os.environ, {'MULTICA_TASK_ID': 'fixture-task-7f2'}):
+            self.assertEqual(self.invoke([], 'task'), 2)
+        self.assertEqual(self.invokes, [])
+        self.assertIn('did not retain the requested task environment', self.stderr.getvalue())
 
     def test_changed_local_skill_scope_does_not_resume(self):
         args = ['--session', str(self.home / 'pi.jsonl')]

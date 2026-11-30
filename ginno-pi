@@ -12,6 +12,7 @@ Multica daemon 通过 pi 协议契约调用本地 CLI:
 技能目录通过会话级 skill_paths 交付；启动前只读验证 OpenAPI 契约。
 MCP 通过 --extension(Multica 生成的 mcp-extension.mjs)静态解析后以 mcp_servers
 交付给会话级 MCP 接口，不执行 JS；Pi 用户级 MCP 配置留给原生 Pi。
+Multica 任务身份按精确白名单用 env_passthrough 交给 Ginno 的 bash，续接前重新核对。
 
 环境变量: GINNO_PI_URL(默认 http://127.0.0.1:8787)
          GINNO_PI_MCP_TRUST_DIR 运维分配的信任目录(须在 Ginno 全局 directories 白名单内)；
@@ -39,6 +40,36 @@ BASE = os.environ.get("GINNO_PI_URL", "http://127.0.0.1:8787")
 WS_BASE = BASE.replace("http", "ws", 1)
 PI_HOME = Path.home() / ".pi" / "agent"
 VERSION = "1.0.2-ginno"  # semver ≥ pi 0.99.0, 免 MCP 能力门拦截
+
+TASK_ENV_KEYS = (
+    "MULTICA_TASK_ID",
+    "MULTICA_SERVER_URL",
+    "MULTICA_DAEMON_PORT",
+    "MULTICA_WORKSPACE_ID",
+    "MULTICA_AGENT_NAME",
+    "MULTICA_AGENT_ID",
+    "MULTICA_TASK_SLOT",
+)
+
+
+def task_environment() -> dict[str, str]:
+    values = {key: os.environ[key] for key in TASK_ENV_KEYS if key in os.environ}
+    for key, value in values.items():
+        if re.fullmatch(r"[\x20-\x7E]{0,1024}", value) is None:
+            raise ValueError(f"Invalid Multica environment variable {key}: expected up to 1024 printable ASCII bytes")
+    return values
+
+
+def require_session_env_support() -> None:
+    spec = http_json("/openapi.json")
+    operation = spec.get("paths", {}).get("/api/sessions", {}).get("post", {})
+    marker = operation.get("x-ginno-session-env-passthrough")
+    # 2 = 任务键(TASK_ID/TASK_SLOT)续接时可更新；1 = 严格相等，同一 chat 第二条消息必然
+    # env_passthrough_mismatch。Multica 每 message 一个 task，标记 1 的 runtime 不可用于续接。
+    if marker != 2:
+        raise ValueError(
+            f"Ginno runtime env-passthrough marker is {marker!r}; Multica chat resume needs marker 2 "
+            f"(task-key update on resume). Upgrade the runtime before dispatching Multica tasks")
 
 _now = lambda: int(time.time() * 1000)
 
@@ -616,9 +647,11 @@ async def run_turn(prompt: str, emitter: PiEmitter, model_pref: dict | None,
                    auto_allow: bool, folder_id: str | None = None,
                    skill_dirs: list[str] | None = None,
                    mcp_servers: list[MCPServerRef] | None = None,
-                   trust_dir: str | None = None) -> int:
+                   trust_dir: str | None = None,
+                   task_env: dict[str, str] | None = None) -> int:
     import websockets
 
+    task_env = task_env or {}
     scope = {"runtime": BASE.rstrip("/"), "cwd": os.getcwd(), "folder_id": folder_id,
              "skill_dirs": skill_dirs or [], "mcp": [r.signature() for r in mcp_servers or []],
              "trust_dir": trust_dir}
@@ -634,6 +667,10 @@ async def run_turn(prompt: str, emitter: PiEmitter, model_pref: dict | None,
             raise
         if sess.get("id") != sid or not session_context_matches(sess, scope):
             raise ValueError("Bound Ginno session context changed; cannot resume")
+        if task_env or sess.get("env_passthrough_keys"):
+            env_path = f"/api/sessions/{urllib.parse.quote(sid, safe='')}/env/verify"
+            if http_json(env_path, {"env_passthrough": task_env}).get("ok") is not True:
+                raise ValueError("Bound Ginno session environment could not be verified; cannot resume")
         if mcp_servers:
             q = f"?mcp_trust_dir={urllib.parse.quote(trust_dir, safe='')}" if trust_dir else ""
             status = http_json(f"/api/sessions/{urllib.parse.quote(sid, safe='')}/mcp{q}")
@@ -651,6 +688,8 @@ async def run_turn(prompt: str, emitter: PiEmitter, model_pref: dict | None,
             body["mcp_servers"] = [r.body() for r in mcp_servers]
         if mcp_servers and trust_dir:
             body["mcp_trust_dir"] = trust_dir
+        if task_env:
+            body["env_passthrough"] = task_env
         sess = http_json("/api/sessions", body)
         if not sess.get("ok", sess.get("session_id")):
             raise ValueError(f"Ginno session creation failed: {sess.get('error', 'unknown error')}")
@@ -659,6 +698,8 @@ async def run_turn(prompt: str, emitter: PiEmitter, model_pref: dict | None,
             raise ValueError("Ginno session response missing id")
         if not session_context_matches(sess, scope):
             raise ValueError("Ginno session did not retain requested context or skill_paths; task stopped")
+        if task_env and sess.get("env_passthrough_keys") != sorted(task_env):
+            raise ValueError("Ginno session did not retain the requested task environment; task stopped")
     provider = sess.get("provider") or sess.get("model_provider")
     actual_model = sess.get("model_name") or sess.get("model")
     if model_pref and (provider, actual_model) != (model_pref["provider"], model_pref["id"]):
@@ -774,7 +815,8 @@ async def run_turn(prompt: str, emitter: PiEmitter, model_pref: dict | None,
 async def rpc_loop(emitter: PiEmitter, model_pref: dict | None, auto_allow: bool,
                    folder_id: str | None, skill_dirs: list[str] | None = None,
                    mcp_servers: list[MCPServerRef] | None = None,
-                   trust_dir: str | None = None) -> int:
+                   trust_dir: str | None = None,
+                   task_env: dict[str, str] | None = None) -> int:
     loop = asyncio.get_event_loop()
     reader = asyncio.StreamReader()
     await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader) if False else _StdinProto(reader), sys.stdin)
@@ -794,7 +836,8 @@ async def rpc_loop(emitter: PiEmitter, model_pref: dict | None, auto_allow: bool
                           "data": {"disposition": "handled"}})
             rc = await run_turn(cmd.get("message", ""), emitter,
                                 model_pref, auto_allow, folder_id=folder_id,
-                                skill_dirs=skill_dirs, mcp_servers=mcp_servers, trust_dir=trust_dir)
+                                skill_dirs=skill_dirs, mcp_servers=mcp_servers, trust_dir=trust_dir,
+                                task_env=task_env)
         elif ctype == "steer":
             # v1: 回执 queued，不真正插入运行中 turn
             emitter.emit({"type": "queue_update", "steering": [cmd.get("message", "")]})
@@ -883,6 +926,9 @@ def main() -> int:
 
     mcp_servers: list[MCPServerRef] = []
     try:
+        task_env = task_environment()
+        if task_env:
+            require_session_env_support()
         for ext in args.extension:
             mcp_servers.extend(parse_mcp_extension(ext))
         if len(mcp_servers) > 8:
@@ -900,7 +946,7 @@ def main() -> int:
             if not folder_id:
                 raise ValueError("task cwd mount failed; task stopped")
             rc = asyncio.run(rpc_loop(emitter, model_pref, auto_allow, folder_id,
-                                      skill_dirs, mcp_servers, trust_dir))
+                                      skill_dirs, mcp_servers, trust_dir, task_env))
         else:
             # Legacy daemon leaves stdin open while passing the prompt in argv.
             # Do not wait for EOF in that case (or read interactively from a TTY).
@@ -922,7 +968,7 @@ def main() -> int:
                 raise ValueError("task cwd mount failed; task stopped")
             rc = asyncio.run(run_turn(prompt, emitter, model_pref, auto_allow,
                                       folder_id=folder_id, skill_dirs=skill_dirs, mcp_servers=mcp_servers,
-                                      trust_dir=trust_dir))
+                                      trust_dir=trust_dir, task_env=task_env))
     except Exception as exc:
         log(f"[ginno-pi] {exc}")
         emitter.emit({"type": "error", "message": str(exc)})
