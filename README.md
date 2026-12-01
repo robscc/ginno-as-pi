@@ -1,6 +1,6 @@
 # ginno-as-pi
 
-把 [Ginno](https://github.com/robscc/ginno)（ 桌面智能体）伪装成 **pi coding agent**，让 Multicadaemon 把它当成一个本地 agent 队友来派活。
+把 [Ginno](https://github.com/robscc/ginno)（桌面智能体）伪装成 **pi coding agent**，让 Multica daemon 把它当成一个本地 agent 队友来派活。
 
 ```
 Multica 平台 ──领任务──▶ multica daemon ──pi 协议──▶ ~/.local/bin/pi (wrapper)
