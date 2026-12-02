@@ -1,6 +1,7 @@
 """Contract tests: real shim HTTP serialization, mocked HTTP/WS transports only."""
 import asyncio
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -39,6 +40,7 @@ class ContractTests(unittest.TestCase):
         self.folder_response = {'ok': True, 'folder': {'id': 'folder-42', 'path': os.getcwd()}}
         self.drop_paths = False
         self.session = None
+        self.next_session_id = "session-42"
         self.ws_urls = []
         self.foreign_end = False
         self.stderr = io.StringIO()
@@ -50,6 +52,7 @@ class ContractTests(unittest.TestCase):
         ]}
         self.replace_model = False
         self.mcp_state = 'connected'
+        self.recovered_mcp_state = 'connected'
         self.mcp_support = True
         self.session_env = {}
         self.drop_env = False
@@ -58,9 +61,12 @@ class ContractTests(unittest.TestCase):
         self.addCleanup(task_env.stop)
         for name in self.ns['TASK_ENV_KEYS']:
             os.environ.pop(name, None)
-        def mcp_result(requested):
-            return {'ok': True, 'version': 1, 'servers': [
+        def mcp_result(requested, trust_dir=None):
+            result = {'ok': True, 'version': 1, 'servers': [
                 {'name': r['name'], 'state': self.mcp_state, 'tools': []} for r in requested]}
+            if trust_dir:
+                result['trust_dir'] = trust_dir
+            return result
         self.mcp_result = mcp_result
         owner = self
 
@@ -78,7 +84,7 @@ class ContractTests(unittest.TestCase):
                 pass
 
         async def connect(url, **kwargs):
-            self.assertEqual(url, self.ns['WS_BASE'] + '/api/ws/sessions/session-42')
+            self.assertEqual(url, self.ns['WS_BASE'] + '/api/ws/sessions/' + self.session['id'])
             self.ws_urls.append(url)
             return WS()
         self.ws_module = types.SimpleNamespace(connect=connect)
@@ -106,18 +112,26 @@ class ContractTests(unittest.TestCase):
         elif path == '/api/folders':
             result = self.folder_response
         elif path == '/api/sessions':
-            result = {'ok': True, 'id': 'session-42', 'context_folders': body['context_folders'],
+            result = {'ok': True, 'id': self.next_session_id, 'context_folders': body['context_folders'],
                       'primary_folder': body['primary_folder'],
                       'provider': body.get('provider', 'gateway'),
                       'model': 'different' if self.replace_model else body.get('model', 'org/model')}
             if not self.drop_paths:
                 result['skill_dirs'] = body.get('skill_paths', [])
-            result['mcp'] = self.mcp_result(body.get('mcp_servers') or [])
+            refs = body.get('mcp_servers') or []
+            trust_dir = body.get('mcp_trust_dir')
+            result['mcp'] = self.mcp_result(refs, trust_dir)
+            result['session_mcp'] = [
+                {'name': ref['name'], 'endpoint_id': hashlib.sha256(ref['url'].encode()).hexdigest()}
+                for ref in refs
+            ]
+            if trust_dir:
+                result['mcp_trust_dir'] = trust_dir
             self.session_env = body.get('env_passthrough') or {}
             if self.session_env and not self.drop_env:
                 result['env_passthrough_keys'] = sorted(self.session_env)
             self.session = result
-        elif path == '/api/sessions/session-42/env/verify':
+        elif path.startswith('/api/sessions/') and path.endswith('/env/verify'):
             self.assertEqual(method, 'POST')
             # marker 2 语义：整体覆盖并返回 updated；非法键仍 422
             bad = set(body['env_passthrough']) - set(self.ns['TASK_ENV_KEYS'])
@@ -129,13 +143,17 @@ class ContractTests(unittest.TestCase):
             if self.session is not None:
                 self.session['env_passthrough_keys'] = sorted(self.session_env)
             result = {'ok': True, 'updated': updated}
-        elif path.startswith('/api/sessions/session-42/mcp'):
-            if self.session is None:
+        elif path.startswith('/api/sessions/') and urllib.parse.urlsplit(path).path.endswith('/mcp'):
+            if self.session is None or urllib.parse.urlsplit(path).path != f"/api/sessions/{self.session['id']}/mcp":
                 raise urllib.error.HTTPError(url, 404, 'not found', {}, io.BytesIO())
+            if method == 'PUT':
+                self.mcp_state = self.recovered_mcp_state
+                self.session['mcp'] = self.mcp_result(body['mcp_servers'], body.get('mcp_trust_dir'))
             result = self.session['mcp']
-        elif path == '/api/sessions/session-42':
-            if self.session is None:
-                raise urllib.error.HTTPError(url, 404, 'not found', {}, io.BytesIO())
+        elif method == 'GET' and path.startswith('/api/sessions/'):
+            if self.session is None or path != f"/api/sessions/{self.session['id']}":
+                failure = io.BytesIO(b'{"ok":false,"error":"unknown session"}')
+                raise urllib.error.HTTPError(url, 404, 'not found', {}, failure)
             result = dict(self.session)
             result['context_dirs'] = [{'id': fid, 'missing': False}
                                       for fid in result.pop('context_folders')]
@@ -202,19 +220,82 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(sum(path == '/api/sessions' for _, path, _ in self.calls), 1)
         self.assertEqual([row['message'] for row in self.invokes], ['first', 'second'])
 
-    def test_missing_or_changed_bound_session_does_not_fork(self):
-        for missing in (True, False):
-            args = ['--session', str(self.home / f'{missing}.jsonl')]
-            self.assertEqual(self.invoke(args, 'first'), 0)
-            if missing:
-                self.session = None
-            else:
-                self.session['primary_folder'] = 'other-folder'
-            self.calls.clear()
-            self.invokes.clear()
-            self.assertEqual(self.invoke(args, 'second'), 2)
-            self.assertNotIn('/api/sessions', [path for _, path, _ in self.calls])
-            self.assertEqual(self.invokes, [])
+    def test_missing_bound_session_creates_and_rebinds_before_invoking(self):
+        transcript = self.home / 'pi.jsonl'
+        binding_path = transcript.with_suffix('.jsonl.ginno.json')
+        skill = self.skill()
+        args = ['--session', str(transcript), '--skill', str(skill)]
+        os.environ.update(MULTICA_WORKSPACE_ID='workspace-fixture', MULTICA_TASK_ID='old-task')
+        self.assertEqual(self.invoke(args, 'first'), 0)
+        previous_transcript = transcript.read_bytes()
+        old_binding = json.loads(binding_path.read_text())
+        self.session = None
+        self.next_session_id = 'session-43'
+        os.environ['MULTICA_TASK_ID'] = 'new-task'
+        self.calls.clear()
+        self.invokes.clear()
+
+        prompt = '  second task\noriginal text  '
+        self.assertEqual(self.invoke(args, prompt), 0)
+        session_requests = [(method, path, body) for method, path, body in self.calls
+                            if path.startswith('/api/sessions')]
+        self.assertEqual([request[:2] for request in session_requests], [
+            ('GET', '/api/sessions/session-42'), ('POST', '/api/sessions'),
+        ])
+        created = session_requests[-1][2]
+        self.assertEqual(created['context_folders'], ['folder-42'])
+        self.assertEqual(created['primary_folder'], 'folder-42')
+        self.assertEqual(created['skill_paths'], [str(skill.parent)])
+        self.assertEqual(created['env_passthrough'], {
+            'MULTICA_WORKSPACE_ID': 'workspace-fixture', 'MULTICA_TASK_ID': 'new-task',
+        })
+        self.assertEqual([e['message'] for e in self.invokes], [prompt])
+        self.assertTrue(self.ws_urls[-1].endswith('/session-43'))
+        self.assertEqual(json.loads(binding_path.read_text()), {**old_binding, 'ginno_id': 'session-43'})
+        self.assertTrue(transcript.read_bytes().startswith(previous_transcript))
+        self.assertEqual(sum(json.loads(line)['type'] == 'session' for line in transcript.read_text().splitlines()), 1)
+
+        self.calls.clear()
+        self.assertEqual(self.invoke(args, 'third'), 0)
+        self.assertIn(('GET', '/api/sessions/session-43', None), self.calls)
+        self.assertNotIn('/api/sessions', [uri for _, uri, _ in self.calls])
+
+    def test_changed_bound_session_context_does_not_fork(self):
+        args = ['--session', str(self.home / 'changed.jsonl')]
+        self.assertEqual(self.invoke(args, 'first'), 0)
+        self.session['primary_folder'] = 'other-folder'
+        self.calls.clear()
+        self.invokes.clear()
+        self.assertEqual(self.invoke(args, 'second'), 2)
+        self.assertNotIn('/api/sessions', [path for _, path, _ in self.calls])
+        self.assertEqual(self.invokes, [])
+
+    def test_recovery_is_limited_to_the_bound_session_lookup(self):
+        transcript = self.home / 'pi.jsonl'
+        binding_path = transcript.with_suffix('.jsonl.ginno.json')
+        args = ['--session', str(transcript)]
+        os.environ['MULTICA_TASK_ID'] = 'fixture'
+        self.assertEqual(self.invoke(args, 'first'), 0)
+        binding = binding_path.read_bytes()
+        original = self.urlopen
+        for suffix, status in [('', 403), ('', 503), ('/env/verify', 404)]:
+            with self.subTest(suffix=suffix, status=status):
+                path = '/api/sessions/session-42' + suffix
+
+                def failing(request, **kwargs):
+                    if urllib.parse.urlsplit(request.full_url).path == path:
+                        raise urllib.error.HTTPError(request.full_url, status, 'fixture error', {}, io.BytesIO())
+                    return original(request, **kwargs)
+
+                self.urlopen = failing
+                self.calls.clear()
+                self.invokes.clear()
+                self.assertEqual(self.invoke(args, 'second'), 2)
+                self.assertNotIn('/api/sessions', [uri for _, uri, _ in self.calls])
+                self.assertEqual(self.invokes, [])
+                self.assertEqual(binding_path.read_bytes(), binding)
+                self.assertIn(f'{path} -> {status}', self.stderr.getvalue())
+        self.urlopen = original
 
     def test_task_env_allowlist_and_resume_use_request_body(self):
         args = ['--session', str(self.home / 'pi.jsonl')]
@@ -464,6 +545,71 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(self.invoke(['--extension', ext], 'task'), 2)
         self.assertIn('k=disconnected', self.stderr.getvalue())
         self.assertEqual(self.invokes, [])
+
+    def test_pending_mcp_after_creation_reconnects_before_binding(self):
+        td = self.trust_dir({'kmc': {'url': 'https://kmc.example.com/mcp',
+            'header_refs': {'Knowledge-Token': 'local-key'}, 'passthrough_headers': ['X-Multica-Task-Id']}})
+        ext = self.write_extension({'kmc': {'type': 'http', 'url': 'https://kmc.example.com/mcp',
+            'headers': {'Knowledge-Token': 'SYNTHETIC-CREDENTIAL', 'X-Multica-Task-Id': 'current-task'}}})
+        path = self.home / 'existing.jsonl'
+        header = {'type': 'session', 'id': 'existing-pi-id', 'version': 3}
+        path.write_text(json.dumps(header) + '\n')
+        self.mcp_state = 'pending'
+        with patch.dict(os.environ, {'GINNO_PI_MCP_TRUST_DIR': td}):
+            self.assertEqual(self.invoke(['--session', str(path), '--extension', ext], 'first'), 0)
+        session_requests = [(method, path, body) for method, path, body in self.calls
+                            if path.startswith('/api/sessions')]
+        self.assertEqual([(method, path) for method, path, _ in session_requests], [
+            ('POST', '/api/sessions'), ('PUT', '/api/sessions/session-42/mcp'),
+        ])
+        self.assertEqual(session_requests[1][2], {
+            'mcp_trust_dir': td,
+            'mcp_servers': [{
+                'name': 'kmc', 'transport': 'streamable-http', 'url': 'https://kmc.example.com/mcp',
+                'request_headers': {'x-multica-task-id': 'current-task'},
+            }],
+        })
+        self.assertEqual(json.loads(path.with_suffix('.jsonl.ginno.json').read_text())['pi_id'], header['id'])
+        self.assertEqual([event['message'] for event in self.invokes], ['first'])
+        self.assertNotIn('SYNTHETIC-CREDENTIAL', json.dumps(session_requests) + self.stderr.getvalue())
+
+    def test_pending_mcp_on_resume_reconnects_on_the_current_binding(self):
+        refs = {'k': {'type': 'http', 'url': 'https://k.example.com/mcp'}}
+        path = self.home / 'thread.jsonl'
+        args = ['--session', str(path), '--extension', self.write_extension(refs)]
+        self.assertEqual(self.invoke(args, 'first'), 0)
+        binding = path.with_suffix('.jsonl.ginno.json').read_bytes()
+        self.session['mcp']['servers'][0]['state'] = 'pending'
+        self.calls.clear()
+        self.invokes.clear()
+
+        self.assertEqual(self.invoke(args, 'second'), 0)
+        self.assertEqual([request[:2] for request in self.calls if request[1].startswith('/api/sessions')], [
+            ('GET', '/api/sessions/session-42'), ('GET', '/api/sessions/session-42/mcp'),
+            ('PUT', '/api/sessions/session-42/mcp'),
+        ])
+        self.assertEqual(path.with_suffix('.jsonl.ginno.json').read_bytes(), binding)
+        self.assertEqual([event['message'] for event in self.invokes], ['second'])
+
+        self.session['mcp']['servers'][0]['state'] = 'pending'
+        self.session['session_mcp'][0]['endpoint_id'] = '0' * 64
+        self.calls.clear()
+        self.invokes.clear()
+        self.assertEqual(self.invoke(args, 'changed'), 2)
+        self.assertIn('saved MCP configuration differs', self.stderr.getvalue())
+        self.assertFalse(any(method == 'PUT' for method, *_ in self.calls))
+        self.assertFalse(self.invokes)
+
+    def test_failed_mcp_reconnect_stops_without_binding_or_invoking(self):
+        ext = self.write_extension({'k': {'type': 'http', 'url': 'https://k.example.com/mcp'}})
+        path = self.home / 'not-connected.jsonl'
+        self.mcp_state = 'pending'
+        self.recovered_mcp_state = 'disconnected'
+        self.assertEqual(self.invoke(['--session', str(path), '--extension', ext], 'task'), 2)
+        self.assertIn('k=disconnected', self.stderr.getvalue())
+        self.assertEqual(sum(method == 'PUT' for method, *_ in self.calls), 1)
+        self.assertFalse(path.with_suffix('.jsonl.ginno.json').exists())
+        self.assertFalse(self.invokes)
 
     def test_mcp_runtime_error_code_and_issues_are_surfaced(self):
         ext = self.write_extension({'k': {'type': 'http', 'url': 'https://k.example.com/mcp'}})
