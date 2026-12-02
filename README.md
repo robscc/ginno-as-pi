@@ -20,7 +20,8 @@ Multica 平台 ──领任务──▶ multica daemon ──pi 协议──▶ 
 | 带认证 MCP | 凭据走运维信任目录 `mcp_trust_dir`；**令牌值永不转发**（结构保证） |
 | 非凭据头 | 仅 grant `passthrough_headers` 声明的头名透传（默认拒绝，无内置名单） |
 | 模型 | 清单来自 Ginno `/api/model_configs`；支持 `--provider X --model Y` 与 `provider/model` |
-| 会话续接 | Pi `--session` 文件持久绑定 Ginno 会话；稳定键摘要校验，上下文变化自动新建 |
+| 会话续接 | Pi `--session` 文件持久绑定 Ginno 会话。上下文变化或查询绑定会话返回 HTTP 404 时，新建 Ginno 会话并更新原 Pi 会话的绑定。 |
+| 会话 MCP 重连 | 创建或续接时遇到 `pending`，核对原会话保存的端点和信任目录后重连。连接就绪后发送任务。 |
 | 任务环境 | 7 个 `MULTICA_*` → `env_passthrough`，`multica chat upload` 据此关联附件 |
 | 旧 runtime | 每个能力有 OpenAPI marker 探测，缺失即 fail-closed，不留半成品 |
 
@@ -49,7 +50,7 @@ GINNO_PI_MCP_TRUST_DIR=<allowlisted-dir> ginno-pi --trust-init "KMC-MCP=https://
 ## 测试
 
 ```bash
-python3 -m unittest test_cli test_contract          # 55 项契约测试
+python3 -m unittest test_cli test_contract          # CLI 与续接契约测试
 python3 e2e_session_mcp.py                           # 真实 runtime + 回环 MCP
 python3 e2e_trust_dir.py                             # 带认证 + 信任目录
 # Multica oracle：用 daemon 自己的 pi backend 当裁判，见 oracle/README.md

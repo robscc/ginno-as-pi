@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -63,7 +64,6 @@ def stable_env_digest(task_env: dict[str, str]) -> str | None:
     if not stable:
         return None
     canon = json.dumps(stable, sort_keys=True, ensure_ascii=False)
-    import hashlib
     return hashlib.sha256(canon.encode()).hexdigest()
 
 
@@ -368,19 +368,42 @@ def require_session_mcp_support(needs_trust_dir: bool = False,
             "forwarded — upgrade the runtime")
 
 
-def verify_session_mcp(sess: dict, requested: list[MCPServerRef]) -> None:
-    """创建/续接后核对：每个请求的 server 都必须 connected（零工具也算 connected）。"""
-    mcp = sess.get("mcp")
+def verify_session_mcp(mcp: dict | None, requested: list[MCPServerRef], *, allow_pending: bool = False) -> bool:
+    """Return false for a matching scope that needs reconnecting. Reject other failures."""
     if not isinstance(mcp, dict) or mcp.get("ok") is not True or mcp.get("version") != 1:
         raise ValueError("Ginno session response lacks a valid mcp block; task stopped")
-    by_name = {s.get("name"): s for s in (mcp.get("servers") or []) if isinstance(s, dict)}
-    problems = []
-    for ref in requested:
-        state = by_name.get(ref.name, {}).get("state")
-        if state != "connected":
-            problems.append(f"{ref.name}={state or 'missing'}")
-    if problems:
-        raise ValueError("Session MCP servers not connected: " + ", ".join(problems) + "; task stopped")
+    by_name = {s["name"]: s.get("state") for s in (mcp.get("servers") or [])
+               if isinstance(s, dict) and isinstance(s.get("name"), str)}
+    problems = {ref.name: by_name.get(ref.name) or "missing" for ref in requested
+                if by_name.get(ref.name) != "connected"}
+    if not problems:
+        return True
+    if (allow_pending and all(state == "pending" for state in problems.values())
+            and set(by_name) == {ref.name for ref in requested}):
+        return False
+    reason = ", ".join(f"{name}={state}" for name, state in problems.items())
+    raise ValueError(f"Session MCP servers not connected: {reason}; task stopped")
+
+
+def ensure_session_mcp(sid: str, session: dict, status: dict | None,
+                       requested: list[MCPServerRef], trust_dir: str | None) -> None:
+    if verify_session_mcp(status, requested, allow_pending=True):
+        return
+    # Reconnect only the existing authorized endpoints. A pending status alone
+    # doesn't distinguish eviction from a scope edited by another client.
+    saved = session.get("session_mcp")
+    expected = {ref.name: hashlib.sha256(ref.url.encode()).hexdigest() for ref in requested}
+    if (not isinstance(saved, list) or len(saved) != len(expected)
+            or {ref["name"]: ref.get("endpoint_id") for ref in saved
+                if isinstance(ref, dict) and isinstance(ref.get("name"), str)} != expected
+            or session.get("mcp_trust_dir") != trust_dir or status.get("trust_dir") != trust_dir):
+        raise ValueError("Ginno session's saved MCP configuration differs from this task; task stopped")
+    path = f"/api/sessions/{urllib.parse.quote(sid, safe='')}/mcp"
+    body = {"mcp_servers": [ref.body() for ref in requested]}
+    if trust_dir is not None:
+        body["mcp_trust_dir"] = trust_dir
+    log("[ginno-pi] Reconnecting pending session MCP servers")
+    verify_session_mcp(http_json(path, body, method="PUT"), requested)
 
 
 def require_skill_paths_support() -> None:
@@ -611,6 +634,12 @@ def collect_upload_markdown(tool_name: str, result) -> str | None:
 
 # ---------- Ginno 会话驱动 ----------
 
+class GinnoHTTPError(ValueError):
+    def __init__(self, status_code: int, message: str):
+        super().__init__(message)
+        self.status_code = status_code
+
+
 def http_json(path: str, body: dict | None = None, method: str | None = None):
     timeout = 30 if "/mcp" in path else (10 if body is None else 15)
     if body is None:
@@ -637,7 +666,7 @@ def http_json(path: str, body: dict | None = None, method: str | None = None):
             text += f": {payload['error']}"
         if payload.get("issues"):
             text += f" issues={json.dumps(payload['issues'], ensure_ascii=False)}"
-        raise ValueError(text) from None
+        raise GinnoHTTPError(exc.code, text) from None
     return json.loads(r.read())
 
 
@@ -676,15 +705,18 @@ async def run_turn(prompt: str, emitter: PiEmitter, model_pref: dict | None,
              "trust_dir": trust_dir,
              "env_digest": stable_env_digest(task_env)}
     emitter.start(scope)
+    mcp_status = None
     if emitter.binding:
         sid = emitter.binding["ginno_id"]
         try:
             sess = http_json("/api/sessions/" + urllib.parse.quote(sid, safe=""))
-        except urllib.error.HTTPError as exc:
-            if exc.code == 404:
-                exc.close()
-                raise ValueError("Bound Ginno session no longer exists; start a new Multica session") from exc
-            raise
+        except GinnoHTTPError as exc:
+            if exc.status_code != 404:
+                raise
+            log("[ginno-pi] Bound Ginno session no longer exists; creating a new Ginno conversation")
+            # Keep the transcript and replace the on-disk binding after the new session is verified.
+            emitter.binding = None
+    if emitter.binding:
         if sess.get("id") != sid or not session_context_matches(sess, scope):
             raise ValueError("Bound Ginno session context changed; cannot resume")
         if task_env or sess.get("env_passthrough_keys"):
@@ -694,8 +726,7 @@ async def run_turn(prompt: str, emitter: PiEmitter, model_pref: dict | None,
                 raise ValueError("Bound Ginno session task environment could not be updated; cannot resume")
         if mcp_servers:
             q = f"?mcp_trust_dir={urllib.parse.quote(trust_dir, safe='')}" if trust_dir else ""
-            status = http_json(f"/api/sessions/{urllib.parse.quote(sid, safe='')}/mcp{q}")
-            verify_session_mcp({"mcp": status}, mcp_servers)
+            mcp_status = http_json(f"/api/sessions/{urllib.parse.quote(sid, safe='')}/mcp{q}")
     else:
         title = prompt.strip().splitlines()[0][:60] if prompt.strip() else "multica task"
         body = {"project_slug": "default", "workspace": "main", "title": f"[multica] {title}"}
@@ -721,13 +752,14 @@ async def run_turn(prompt: str, emitter: PiEmitter, model_pref: dict | None,
             raise ValueError("Ginno session did not retain requested context or skill_paths; task stopped")
         if task_env and sess.get("env_passthrough_keys") != sorted(task_env):
             raise ValueError("Ginno session did not retain the requested task environment; task stopped")
+        mcp_status = sess.get("mcp")
     provider = sess.get("provider") or sess.get("model_provider")
     actual_model = sess.get("model_name") or sess.get("model")
     if model_pref and (provider, actual_model) != (model_pref["provider"], model_pref["id"]):
         raise ValueError("Ginno session model differs from the selected model; start a new chat to switch models")
+    if mcp_servers:
+        ensure_session_mcp(sid, sess, mcp_status, mcp_servers, trust_dir)
     if not emitter.binding:
-        if mcp_servers:
-            verify_session_mcp(sess, mcp_servers)
         emitter.bind(sid, scope)
 
     turn_id = os.urandom(8).hex()
