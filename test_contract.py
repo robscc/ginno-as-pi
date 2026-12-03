@@ -36,6 +36,8 @@ class ContractTests(unittest.TestCase):
         self.ns['PI_HOME'] = self.home
         self.calls = []
         self.invokes = []
+        self.frames = None
+        self.ws_requests = []
         self.schema = openapi()
         self.folder_response = {'ok': True, 'folder': {'id': 'folder-42', 'path': os.getcwd()}}
         self.drop_paths = False
@@ -63,7 +65,8 @@ class ContractTests(unittest.TestCase):
             os.environ.pop(name, None)
         def mcp_result(requested, trust_dir=None):
             result = {'ok': True, 'version': 1, 'servers': [
-                {'name': r['name'], 'state': self.mcp_state, 'tools': []} for r in requested]}
+                {'name': r['name'], 'state': self.mcp_state, 'tools': [],
+                 'request_header_names': sorted(r.get('request_headers') or {})} for r in requested]}
             if trust_dir:
                 result['trust_dir'] = trust_dir
             return result
@@ -72,10 +75,18 @@ class ContractTests(unittest.TestCase):
 
         class WS:
             async def send(self, text):
-                owner.invokes.append(json.loads(text))
+                payload = json.loads(text)
+                owner.ws_requests.append(payload)
+                if payload['type'] == 'invoke':
+                    owner.invokes.append(payload)
             def __aiter__(self):
                 return self
             async def __anext__(self):
+                if owner.frames is not None:
+                    frame = next(owner.frames, None)
+                    if frame is None:
+                        raise StopAsyncIteration
+                    return json.dumps({'turn_id': owner.invokes[-1]['turn_id'], **frame})
                 if owner.foreign_end:
                     owner.foreign_end = False
                     return json.dumps({'event': 'message.end', 'turn_id': 'some-other-turn'})
@@ -728,6 +739,61 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(body['mcp_servers'][0]['request_headers'], {'x-multica-task-id': 'task-123'})
         self.assertNotIn('SECRET', json.dumps(body) + self.stdout.getvalue() + self.stderr.getvalue())
 
+    def test_connected_mcp_refreshes_task_tracking_and_clears_removed_headers(self):
+        url = 'https://kmc.example.com/mcp'
+        td = self.trust_dir({'KMC-MCP': {'url': url, 'header_refs': {'Knowledge-Token': 'local'},
+                                         'passthrough_headers': ['X-Multica-Task-Id']}})
+        headers = {'Knowledge-Token': 'fixture-secret', 'X-Multica-Task-Id': 'task-first'}
+        servers = {'KMC-MCP': {'type': 'http', 'url': url, 'headers': headers}}
+        transcript = self.home / 'thread.jsonl'
+        binding_file = transcript.with_suffix('.jsonl.ginno.json')
+        args = ['--session', str(transcript), '--extension', self.write_extension(servers)]
+        with patch.dict(os.environ, {'GINNO_PI_MCP_TRUST_DIR': td}):
+            self.assertEqual(self.invoke(args, 'first'), 0)
+            binding = binding_file.read_text()
+            headers['X-Multica-Task-Id'] = 'task-next'
+            self.write_extension(servers)
+            self.assertEqual(self.invoke(args, 'second'), 0)
+            del headers['X-Multica-Task-Id']
+            self.write_extension(servers)
+            self.assertEqual(self.invoke(args, 'third'), 0)
+            self.assertEqual(self.invoke(args, 'fourth'), 0)
+        updates = [body for method, uri, body in self.calls if method == 'PUT' and uri.endswith('/mcp')]
+        self.assertEqual(len(updates), 2)
+        self.assertEqual(updates[0]['mcp_servers'][0]['request_headers'], {'x-multica-task-id': 'task-next'})
+        self.assertNotIn('request_headers', updates[1]['mcp_servers'][0])
+        self.assertTrue(all(body['mcp_trust_dir'] == td for body in updates))
+        self.assertEqual(binding_file.read_text(), binding)
+        self.assertEqual([msg['message'] for msg in self.invokes], ['first', 'second', 'third', 'fourth'])
+        self.assertEqual(sum(uri == '/api/sessions' for _, uri, _ in self.calls), 1)
+        self.assertNotIn('fixture-secret', json.dumps(self.calls) + self.stdout.getvalue() + self.stderr.getvalue())
+        self.assertNotIn('task-next', binding + self.stdout.getvalue() + self.stderr.getvalue())
+
+    def test_mcp_refresh_refusal_stops_before_updating_environment_or_invoking(self):
+        url = 'https://k.example.com/mcp'
+        td = self.trust_dir({'k': {'url': url, 'passthrough_headers': ['X-Multica-Task-Id']}})
+        config = {'k': {'type': 'http', 'url': url, 'headers': {'X-Multica-Task-Id': 'fixture-trace'}}}
+        args = ['--session', str(self.home / 'busy.jsonl'), '--extension', self.write_extension(config)]
+        with patch.dict(os.environ, {'GINNO_PI_MCP_TRUST_DIR': td, 'MULTICA_TASK_ID': 'first'}):
+            self.assertEqual(self.invoke(args, 'first'), 0)
+            urlopen = self.urlopen
+
+            def busy(request, **kwargs):
+                if request.get_method() == 'PUT':
+                    error = io.BytesIO(b'{"ok":false,"code":"session_busy"}')
+                    raise urllib.error.HTTPError(request.full_url, 409, 'busy', {}, error)
+                return urlopen(request, **kwargs)
+
+            self.urlopen = busy
+            os.environ['MULTICA_TASK_ID'] = 'second'
+            self.calls.clear()
+            self.invokes.clear()
+            self.assertEqual(self.invoke(args, 'second'), 2)
+        self.assertIn('[session_busy]', self.stderr.getvalue())
+        self.assertFalse(self.invokes)
+        self.assertFalse(any(path.endswith('/env/verify') for _, path, _ in self.calls))
+        self.assertEqual(self.session_env['MULTICA_TASK_ID'], 'first')
+
     def test_request_headers_requires_capability_marker(self):
         td = self.trust_dir({'KMC-MCP': {'url': 'https://kmc.example.com/mcp', 'header_refs': {'Knowledge-Token': 'k'},
                                          'passthrough_headers': ['X-Multica-Task-Id']}})
@@ -800,26 +866,6 @@ class ContractTests(unittest.TestCase):
         self.assertNotIn('"structuredContent"', block)
 
     def test_upload_markdown_auto_attached_when_model_omits_it(self):
-        real = unittest.mock.AsyncMock(return_value=0)
-        captured = {}
-        async def fake_turn(prompt, emitter, model_pref, auto_allow, **kw):
-            # 模拟 Ginno 事件流：bash 上传成功，模型最终回复却没贴 markdown
-            async def events():
-                yield {"event": "tool.start", "id": "t1", "name": "bash"}
-                yield {"event": "tool.end", "id": "t1", "content": "[exit 0]\n{\"id\": \"a1\", \"markdown_url\": \"https://x/att/a1\", \"markdown\": \"![\\u5496\\u5561\\u676f.png](https://x/att/a1)\"}\n--- stderr ---\nUploaded: 咖啡杯.png\n"}
-                yield {"event": "token.delta", "content": "已生成并上传咖啡杯图案。"}
-                yield {"event": "message.end"}
-            # 走真实 run_turn 的事件循环：用 monkeypatch 替换 websockets.connect
-            class FakeWS:
-                def __init__(self, *a, **k): pass
-                async def __aenter__(self): return self
-                async def __aexit__(self, *a): return False
-                async def send(self, msg): pass
-                def __aiter__(self): return events()
-                async def close(self): pass
-            import ginno_pi_stub  # noqa
-            return None
-        # 更直接：单元测试 collect_upload_markdown + turn_end 拼装逻辑
         ns = self.ns
         f = ns['collect_upload_markdown']
         bash_result = '[exit 0]\n{"id": "a1", "markdown_url": "https://x/att/a1", "markdown": "![\\u5496\\u5561\\u676f.png](https://x/att/a1)"}\n--- stderr ---\nUploaded: 咖啡杯.png\n'
@@ -830,6 +876,86 @@ class ContractTests(unittest.TestCase):
         # 非上传结果 / 非 bash 工具不误判
         self.assertIsNone(f('bash', '[exit 0]\nhello'))
         self.assertIsNone(f('read_file', '{"markdown_url": "https://x/y"}'))
+
+    def test_code_mode_answers_exact_current_approval_and_keeps_auto_allow_policy(self):
+        target = {'runId': 'run-1', 'parentToolCallId': 'repl-1', 'innerCallId': 'run-1/1', 'approvalId': 'approval-1'}
+        for auto_allow in ('1', '0'):
+            with self.subTest(auto_allow=auto_allow), patch.dict(os.environ, {'GINNO_PI_AUTO_ALLOW': auto_allow}):
+                self.ws_requests.clear()
+                permission = {'event': 'permission.request', 'tool': 'bash', **target}
+                self.frames = iter([
+                    {**permission, 'turn_id': None, 'approvalId': 'old-gate'},
+                    permission,
+                    permission,
+                    {'event': 'permission.ack', 'approvalId': 'approval-1', 'accepted': True},
+                    {'event': 'message.end'},
+                ])
+                self.assertEqual(self.invoke([], 'task'), 0)
+                invoke, answer = self.ws_requests
+                self.assertEqual(answer, {'type': 'permission_response', 'turn_id': invoke['turn_id'],
+                                          'decision': 'allow' if auto_allow == '1' else 'deny', **target})
+
+    def test_old_runtime_resume_turn_id_is_adopted_only_from_the_exact_approval_receipt(self):
+        target = {'runId': 'run-1', 'parentToolCallId': 'repl-1', 'innerCallId': 'run-1/1'}
+        next_target = {**target, 'innerCallId': 'run-1/2'}
+        receipt = {'event': 'repl.inner.end', 'frame_session': 'session-42', 'name': 'bash', 'status': 'ok'}
+        self.frames = iter([
+            {'event': 'permission.request', 'tool': 'bash', 'approvalId': 'approval-1', **target},
+            {**receipt, **target, 'turn_id': 'other', 'frame_session': 'other-session'},
+            {**receipt, **target, 'turn_id': 'other', 'innerCallId': 'unrequested'},
+            {'event': 'message.end', 'turn_id': 'other'},
+            {**receipt, **target, 'turn_id': 'resume-1'},
+            {'event': 'permission.request', 'tool': 'bash', 'approvalId': 'approval-2',
+             'turn_id': 'resume-1', **next_target},
+            {**receipt, **next_target, 'turn_id': 'resume-2'},
+            {'event': 'token.delta', 'content': 'Done', 'turn_id': 'resume-2'},
+            {'event': 'message.end', 'turn_id': 'resume-2'},
+        ])
+        self.assertEqual(self.invoke([], 'task'), 0)
+        first, second = [r for r in self.ws_requests if r['type'] == 'permission_response']
+        self.assertEqual((first['approvalId'], second['approvalId'], second['turn_id']),
+                         ('approval-1', 'approval-2', 'resume-1'))
+        events = [json.loads(line) for line in self.stdout.getvalue().splitlines()]
+        final = next(event['message']['content'][0]['text'] for event in events if event['type'] == 'turn_end')
+        self.assertEqual(final, 'Done')
+
+    def test_malformed_or_rejected_code_mode_approval_terminates(self):
+        target = {'runId': 'run-1', 'parentToolCallId': 'repl-1', 'innerCallId': 'run-1/1', 'approvalId': 'approval-1'}
+        for approval, expected_responses in (({'runId': 'run-1'}, 0), (target, 1)):
+            with self.subTest(approval=approval):
+                self.ws_requests.clear()
+                self.frames = iter([
+                    {'event': 'permission.request', 'tool': 'bash', **approval},
+                    {'event': 'permission.ack', 'approvalId': 'approval-1', 'accepted': False},
+                    {'event': 'message.end'},
+                ])
+                self.assertEqual(self.invoke([], 'task'), 2)
+                self.assertEqual(sum(r['type'] == 'permission_response' for r in self.ws_requests), expected_responses)
+
+    def test_inner_bash_receipts_attach_upload_markdown_once(self):
+        markdown = '!file[report.txt](https://fixture.example/attachment/123)'
+        model_markdown = '!file[chart.txt](https://fixture.example/attachment/456)'
+        ignored = '!file[failed.txt](https://fixture.example/attachment/789)'
+
+        def uploaded(link):
+            return json.dumps({'markdown': link, 'markdown_url': link.split('(')[-1][:-1]})
+
+        good = {'event': 'repl.inner.end', 'name': 'bash', 'status': 'ok', 'exitCode': 0, 'timedOut': False}
+        self.frames = iter([
+            {**good, 'name': 'read_file', 'stdoutPreview': uploaded(ignored)},
+            {**good, 'exitCode': 1, 'stdoutPreview': uploaded(ignored)},
+            {**good, 'timedOut': True, 'stdoutPreview': uploaded(ignored)},
+            {**good, 'status': 'denied', 'stdoutPreview': uploaded(ignored)},
+            {**good, 'stdoutPreview': uploaded(markdown)},
+            {**good, 'stdoutPreview': uploaded(markdown)},
+            {**good, 'stdoutPreview': uploaded(model_markdown)},
+            {'event': 'token.delta', 'content': 'Done\n\n' + model_markdown},
+            {'event': 'message.end'},
+        ])
+        self.assertEqual(self.invoke([], 'task'), 0)
+        events = [json.loads(line) for line in self.stdout.getvalue().splitlines()]
+        final = next(event['message']['content'][0]['text'] for event in events if event['type'] == 'turn_end')
+        self.assertEqual(final, f'Done\n\n{model_markdown}\n\n{markdown}')
 
     def test_sf_split_model_flags_with_local_pi_mcp_file(self):
         config = self.home / 'mcp.json'
