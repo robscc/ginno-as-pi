@@ -386,11 +386,17 @@ def verify_session_mcp(mcp: dict | None, requested: list[MCPServerRef], *, allow
 
 
 def ensure_session_mcp(sid: str, session: dict, status: dict | None,
-                       requested: list[MCPServerRef], trust_dir: str | None) -> None:
-    if verify_session_mcp(status, requested, allow_pending=True):
+                       requested: list[MCPServerRef], trust_dir: str | None, *, resuming: bool) -> None:
+    connected = verify_session_mcp(status, requested, allow_pending=True)
+    # The status exposes names only. Replace the complete header snapshot on
+    # each resumed dispatch that uses headers, including clearing removed ones.
+    refresh_headers = resuming and (
+        any(ref.passthrough for ref in requested)
+        or any(server.get("request_header_names") for server in status["servers"])
+    )
+    if connected and not refresh_headers:
         return
-    # Reconnect only the existing authorized endpoints. A pending status alone
-    # doesn't distinguish eviction from a scope edited by another client.
+    # Reuse the saved endpoints and trust directory even when updating headers.
     saved = session.get("session_mcp")
     expected = {ref.name: hashlib.sha256(ref.url.encode()).hexdigest() for ref in requested}
     if (not isinstance(saved, list) or len(saved) != len(expected)
@@ -402,7 +408,10 @@ def ensure_session_mcp(sid: str, session: dict, status: dict | None,
     body = {"mcp_servers": [ref.body() for ref in requested]}
     if trust_dir is not None:
         body["mcp_trust_dir"] = trust_dir
-    log("[ginno-pi] Reconnecting pending session MCP servers")
+    if connected:
+        log("[ginno-pi] Refreshing session MCP request headers")
+    else:
+        log("[ginno-pi] Reconnecting pending session MCP servers")
     verify_session_mcp(http_json(path, body, method="PUT"), requested)
 
 
@@ -600,9 +609,8 @@ class PiEmitter:
 
 # ---------- Multica 附件回贴 ----------
 #
-# `multica chat upload` 只把文件存到服务端并打印一段 markdown（stdout 是 JSON，
-# 含 markdown_url / markdown）；Pi 协议要求 agent 把它贴进最终回复，前端才会渲染。
-# 模型经常只描述"已上传"而漏贴——shim 在转发 bash 结果时顺带收集，turn_end 自动附加。
+# 上传回执提供 markdown_url / markdown 时，shim 收集正文链接并在 turn_end 补齐。
+# 仅返回附件 ID 的智水 CLI 由服务端按任务关联，附件以原生卡片渲染。
 
 _UPLOAD_JSON = re.compile(r'"markdown_url"\s*:\s*"([^"\s]+)"')
 _UPLOAD_MARKDOWN = re.compile(r'"markdown"\s*:\s*"((?:[^"\\]|\\.)*)"')
@@ -691,6 +699,9 @@ def session_context_matches(session: dict, scope: dict) -> bool:
             and (session.get("skill_dirs") or []) == scope["skill_dirs"])
 
 
+_APPROVAL_FIELDS = ("runId", "parentToolCallId", "innerCallId", "approvalId")
+
+
 async def run_turn(prompt: str, emitter: PiEmitter, model_pref: dict | None,
                    auto_allow: bool, folder_id: str | None = None,
                    skill_dirs: list[str] | None = None,
@@ -719,11 +730,6 @@ async def run_turn(prompt: str, emitter: PiEmitter, model_pref: dict | None,
     if emitter.binding:
         if sess.get("id") != sid or not session_context_matches(sess, scope):
             raise ValueError("Bound Ginno session context changed; cannot resume")
-        if task_env or sess.get("env_passthrough_keys"):
-            # marker 2 语义：整体覆盖会话的任务环境（TASK_ID/TASK_SLOT 每 message 更新）
-            env_path = f"/api/sessions/{urllib.parse.quote(sid, safe='')}/env/verify"
-            if http_json(env_path, {"env_passthrough": task_env}).get("ok") is not True:
-                raise ValueError("Bound Ginno session task environment could not be updated; cannot resume")
         if mcp_servers:
             q = f"?mcp_trust_dir={urllib.parse.quote(trust_dir, safe='')}" if trust_dir else ""
             mcp_status = http_json(f"/api/sessions/{urllib.parse.quote(sid, safe='')}/mcp{q}")
@@ -757,9 +763,16 @@ async def run_turn(prompt: str, emitter: PiEmitter, model_pref: dict | None,
     actual_model = sess.get("model_name") or sess.get("model")
     if model_pref and (provider, actual_model) != (model_pref["provider"], model_pref["id"]):
         raise ValueError("Ginno session model differs from the selected model; start a new chat to switch models")
+    resuming = emitter.binding is not None
     if mcp_servers:
-        ensure_session_mcp(sid, sess, mcp_status, mcp_servers, trust_dir)
-    if not emitter.binding:
+        ensure_session_mcp(sid, sess, mcp_status, mcp_servers, trust_dir, resuming=resuming)
+    if resuming and (task_env or sess.get("env_passthrough_keys")):
+        # Leave the running task's environment alone if MCP replacement refused
+        # this dispatch (for example because the original turn is still active).
+        env_path = f"/api/sessions/{urllib.parse.quote(sid, safe='')}/env/verify"
+        if http_json(env_path, {"env_passthrough": task_env}).get("ok") is not True:
+            raise ValueError("Bound Ginno session task environment could not be updated; cannot resume")
+    if not resuming:
         emitter.bind(sid, scope)
 
     turn_id = os.urandom(8).hex()
@@ -771,6 +784,8 @@ async def run_turn(prompt: str, emitter: PiEmitter, model_pref: dict | None,
 
     text_buf: list[str] = []
     uploads: list[str] = []
+    answered_approvals: dict[str, tuple[str, ...]] = {}
+    turn_ids = {turn_id}
     tool_names: dict[str, str] = {}   # id -> name
     usage = {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}
     exit_code = 0
@@ -783,9 +798,17 @@ async def run_turn(prompt: str, emitter: PiEmitter, model_pref: dict | None,
         kind = evt.get("event")
         if not kind:
             continue
-        if evt.get("turn_id") not in (None, "", turn_id):
-            continue
+        frame_turn_id = evt.get("turn_id")
+        if frame_turn_id and frame_turn_id not in turn_ids:
+            # Older Runtimes minted a new event turn ID after an approval.
+            # Only that approval's exact inner receipt can establish the alias.
+            receipt = tuple(evt.get(key) for key in _APPROVAL_FIELDS[:-1])
+            if (kind != "repl.inner.end" or evt.get("frame_session") != sid
+                    or receipt not in answered_approvals.values()):
+                continue
+            turn_ids.add(frame_turn_id)
 
+        upload = None
         if kind == "token.delta" and (d := evt.get("content") or evt.get("delta")):
             text_buf.append(d)
             emitter.emit({"type": "message_update",
@@ -816,15 +839,34 @@ async def run_turn(prompt: str, emitter: PiEmitter, model_pref: dict | None,
                           "toolName": name,
                           "result": result,
                           "isError": bool(evt.get("is_error") or evt.get("error"))})
-            snippet = collect_upload_markdown(name, result)
-            if snippet and snippet not in uploads:
-                uploads.append(snippet)
+            upload = collect_upload_markdown(name, result)
+        elif kind == "repl.inner.end":
+            if (evt.get("name") == "bash" and evt.get("status") == "ok"
+                    and evt.get("exitCode") == 0 and not evt.get("timedOut")):
+                upload = collect_upload_markdown("bash", evt.get("stdoutPreview"))
         elif kind == "permission.request":
-            # 无头模式：按策略自动放行（可用 GINNO_PI_AUTO_ALLOW=0 关闭）
             decision = "allow" if auto_allow else "deny"
+            target = {}
+            if any(key in evt for key in _APPROVAL_FIELDS):
+                # A handshake may replay an older turn's parked approval.
+                if not frame_turn_id:
+                    continue
+                target = {key: evt.get(key) for key in _APPROVAL_FIELDS}
+                if not all(isinstance(value, str) and value for value in target.values()):
+                    exit_code = 2
+                    emitter.emit({"type": "error", "message": "Incomplete Ginno Code Mode approval target"})
+                    break
+                if target["approvalId"] in answered_approvals:
+                    continue
+                answered_approvals[target["approvalId"]] = tuple(target[key] for key in _APPROVAL_FIELDS[:-1])
             log(f"[ginno-pi] permission.request {evt.get('tool')} -> {decision}")
-            await ws.send(json.dumps({"type": "permission_response",
-                                      "decision": decision, "turn_id": turn_id}))
+            await ws.send(json.dumps({"type": "permission_response", "decision": decision,
+                                      "turn_id": frame_turn_id or turn_id, **target}))
+        elif kind == "permission.ack" and evt.get("approvalId") in answered_approvals:
+            if evt.get("accepted") is not True:
+                exit_code = 2
+                emitter.emit({"type": "error", "message": "Ginno rejected the Code Mode approval response"})
+                break
         elif kind == "usage":
             u = (evt.get("turn") or {})
             usage["input"] += u.get("input", 0) or 0
@@ -853,6 +895,8 @@ async def run_turn(prompt: str, emitter: PiEmitter, model_pref: dict | None,
                 "stopReason": "error" if exit_code else "stop",
             }})
             break
+        if upload and upload not in uploads:
+            uploads.append(upload)
     else:
         exit_code = 2
         emitter.emit({"type": "error", "message": "Ginno connection closed before turn completion"})

@@ -21,7 +21,8 @@ Multica 平台 ──领任务──▶ multica daemon ──pi 协议──▶ 
 | 非凭据头 | 仅 grant `passthrough_headers` 声明的头名透传（默认拒绝，无内置名单） |
 | 模型 | 清单来自 Ginno `/api/model_configs`；支持 `--provider X --model Y` 与 `provider/model` |
 | 会话续接 | Pi `--session` 文件持久绑定 Ginno 会话。上下文变化或查询绑定会话返回 HTTP 404 时，新建 Ginno 会话并更新原 Pi 会话的绑定。 |
-| 会话 MCP 重连 | 创建或续接时遇到 `pending`，核对原会话保存的端点和信任目录后重连。连接就绪后发送任务。 |
+| 会话 MCP | 遇到 `pending` 时重连。续接时用当前任务刷新追踪头，也会清除已省略的头。重连和刷新都核对原端点与信任目录。 |
+| Code Mode | 按当前回合的审批 ID 发送决定。内层 `bash` 上传回执提供 Markdown 或链接时，shim 自动补到回复。仅返回附件 ID 的智水 CLI 通过服务端任务关联显示附件卡片。 |
 | 任务环境 | 7 个 `MULTICA_*` → `env_passthrough`，`multica chat upload` 据此关联附件 |
 | 旧 runtime | 每个能力有 OpenAPI marker 探测，缺失即 fail-closed，不留半成品 |
 
