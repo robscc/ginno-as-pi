@@ -95,7 +95,7 @@ def log(*a):
 
 # ---------- ~/.pi 接管 ----------
 
-def collect_skill_dirs(extra_paths: list[str]) -> list[str]:
+def collect_skill_dirs(extra_paths: list[str], *, include_defaults: bool = True) -> list[str]:
     """Normalize to runtime scan roots (root/*/SKILL.md), without copying files."""
     roots: list[str] = []
 
@@ -114,10 +114,10 @@ def collect_skill_dirs(extra_paths: list[str]) -> list[str]:
         if str(root) not in roots:
             roots.append(str(root))
 
-    add(PI_HOME / "skills", False)
-    # SF 版 daemon 把工作区技能写进任务 workdir 的 .pi/skills/（不传 --skill），
-    # 会话必须一并接管该目录。
-    add(Path.cwd() / ".pi" / "skills", False)
+    if include_defaults:
+        add(PI_HOME / "skills", False)
+        # Multica can also supply skills through the task workspace.
+        add(Path.cwd() / ".pi" / "skills", False)
     for raw in extra_paths:
         add(Path(raw), True)
     if len(roots) > 20:
@@ -961,6 +961,13 @@ class _StdinProto(asyncio.Protocol):
 # ---------- main ----------
 
 def main() -> int:
+    argv = sys.argv[1:]
+    options = argv[:argv.index("--")] if "--" in argv else argv
+    if "--orca" in options:
+        from orca_pi import main as orca_main
+
+        return orca_main(argv, globals())
+
     ap = argparse.ArgumentParser(add_help=False)
     ap.add_argument("-p", "--print", action="store_true")
     ap.add_argument("--mode", choices=("json", "rpc"), default="json")
