@@ -27,14 +27,15 @@ Orca 可发现 Ginno 模型、打开和续接同一工作树的会话、接收�
 | 任务目录 | daemon cwd → `context_folders` + `primary_folder` |
 | 技能 | `~/.pi/agent/skills` + cwd `.pi/skills` + `--skill` → 会话级 `skill_paths`（不拼 user query） |
 | MCP | 静态解析 Multica `mcp-extension.mjs`（不执行 JS）→ 会话级 `mcp_servers` |
-| 带认证 MCP | 凭据走运维信任目录 `mcp_trust_dir`；**令牌值永不转发**（结构保证） |
-| 非凭据头 | 仅 grant `passthrough_headers` 声明的头名透传（默认拒绝，无内置名单） |
+| 带认证 MCP | 默认使用 Runtime 的本机信任配置。可指定 `GINNO_PI_MCP_TRUST_DIR`，由 Runtime 读取凭据文件。 |
+| 非凭据头 | 透传 grant 的 `passthrough_headers` 已授权头。未知头只记录名称。 |
+| 信任目录升级 | `GINNO_PI_MCP_PROMOTE=1` 时，任务未声明但信任目录里已登记（且声明了 `passthrough_headers`）的服务会被补成会话级连接；透传头的值只从任务 env 取（目前仅 `x-multica-task-id ← MULTICA_TASK_ID`），无映射或缺值则跳过。默认关闭。 |
 | 模型 | 清单来自 Ginno `/api/model_configs`；支持 `--provider X --model Y` 与 `provider/model` |
 | 会话续接 | Pi `--session` 文件持久绑定 Ginno 会话。上下文变化或查询绑定会话返回 HTTP 404 时，新建 Ginno 会话并更新原 Pi 会话的绑定。 |
 | 会话 MCP | 遇到 `pending` 时重连。续接时用当前任务刷新追踪头，也会清除已省略的头。重连和刷新都核对原端点与信任目录。 |
 | Code Mode | 按当前回合的审批 ID 发送决定。内层 `bash` 上传回执提供 Markdown 或链接时，shim 自动补到回复。仅返回附件 ID 的智水 CLI 通过服务端任务关联显示附件卡片。 |
-| 任务环境 | 7 个 `MULTICA_*` → `env_passthrough`，`multica chat upload` 据此关联附件 |
-| 旧 runtime | 每个能力有 OpenAPI marker 探测，缺失即 fail-closed，不留半成品 |
+| 任务环境 | 通过本机 WebSocket 给当前回合的 bash 交付任务身份、CLI 路径、任务配置、调度参数、临时目录及 `mat_` 凭据。 |
+| 旧 runtime | 支持 `env_passthrough` v2 的 Runtime 继续使用原白名单。shim 按名称提示无法传递的字段。 |
 
 ## 安装
 
@@ -58,6 +59,12 @@ GINNO_PI_MCP_TRUST_DIR=<allowlisted-dir> ginno-pi --trust-init "KMC-MCP=https://
 # daemon 环境注入 GINNO_PI_MCP_TRUST_DIR（launchd plist EnvironmentVariables）
 ```
 
+## 会话级 stdio MCP
+
+`ginno-pi` 可把扩展里 `type: "stdio"`、`transport: "stdio"`，或由 `command` 推断的本地配置交给 Ginno Runtime。启动命令、参数及环境须在 Ginno 本机全局 `mcp/session-trust.json` 中精确审批。用 Ginno 的「设置 → MCP 服务器 → 添加本地 MCP server」生成并核对条目。`--trust-init` 仍用于 HTTP 信任目录。Runtime 需发布 `x-ginno-session-mcp-stdio: 1`，且需要 macOS 或 Linux。
+
+适配器只解析扩展里的数据。命令由授权后的 Runtime 启动。原生 Pi 的扩展和用户级 MCP 配置仍由 Pi 管理。续接文件保存启动配置摘要。[Ginno 会话 MCP 契约](https://github.com/robscc/ginno/blob/main/docs/session-mcp-api.md)
+
 ## 测试
 
 ```bash
@@ -69,6 +76,5 @@ python3 e2e_trust_dir.py                             # 带认证 + 信任目录
 
 ## 安全模型
 
-任务载荷（Multica 下发的任何内容）永远不能让自己获得权限：不执行 JS、令牌值在解析时丢弃、
-每个 MCP 按 (name, url) 本机预登记、透传头默认拒绝、能力缺失即停止。
+MCP 从扩展静态取配置，按服务器名称和 URL 核对本机授权。认证值由 Runtime 读本机信任文件所引用的凭据。`MULTICA_TOKEN` 走独立的本机回合通道，仅供该任务的 bash 使用。
 详见 `oracle/README.md` 与各 commit message。

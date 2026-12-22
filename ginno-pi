@@ -12,7 +12,7 @@ Multica daemon 通过 pi 协议契约调用本地 CLI:
 技能目录通过会话级 skill_paths 交付；启动前只读验证 OpenAPI 契约。
 MCP 通过 --extension(Multica 生成的 mcp-extension.mjs)静态解析后以 mcp_servers
 交付给会话级 MCP 接口，不执行 JS；Pi 用户级 MCP 配置留给原生 Pi。
-Multica 任务身份按精确白名单用 env_passthrough 交给 Ginno 的 bash，续接前重新核对。
+Multica 任务环境按精确白名单交给当前 Ginno 回合的 bash；旧 Runtime 沿用 env_passthrough。
 
 环境变量: GINNO_PI_URL(默认 http://127.0.0.1:8787)
          GINNO_PI_MCP_TRUST_DIR 运维分配的信任目录(须在 Ginno 全局 directories 白名单内)；
@@ -35,6 +35,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from ipaddress import ip_address
 from pathlib import Path
 
 BASE = os.environ.get("GINNO_PI_URL", "http://127.0.0.1:8787")
@@ -42,7 +43,7 @@ WS_BASE = BASE.replace("http", "ws", 1)
 PI_HOME = Path.home() / ".pi" / "agent"
 VERSION = "1.0.2-ginno"  # semver ≥ pi 0.99.0, 免 MCP 能力门拦截
 
-TASK_ENV_KEYS = (
+LEGACY_ENV_KEYS = (
     "MULTICA_TASK_ID",
     "MULTICA_SERVER_URL",
     "MULTICA_DAEMON_PORT",
@@ -53,9 +54,23 @@ TASK_ENV_KEYS = (
 )
 
 
-# 续接身份校验只看稳定键：同一 chat 内它们不变；TASK_ID/TASK_SLOT 每 message 都变，
-# 由 /env/verify 在续接时更新。稳定键变化 = 逻辑上另一个 chat 的上下文 → 新建会话。
-STABLE_ENV_KEYS = frozenset(k for k in TASK_ENV_KEYS if k not in ("MULTICA_TASK_ID", "MULTICA_TASK_SLOT"))
+TASK_ENV_KEYS = LEGACY_ENV_KEYS + (
+    "MULTICA_CLI_PATH",
+    "MULTICA_TASK_CONFIG_ROOT",
+    "MULTICA_TASK_WORKSPACES_ROOT",
+    "MULTICA_AUTOPILOT_ID",
+    "MULTICA_AUTOPILOT_RUN_ID",
+    "MULTICA_QUICK_CREATE_TASK_ID",
+    "MULTICA_QUICK_CREATE_ATTACHMENT_IDS",
+    "MULTICA_QUICK_CREATE_DEFAULT_ASSIGNEE_TYPE",
+    "MULTICA_QUICK_CREATE_DEFAULT_ASSIGNEE_ID",
+    "MULTICA_TOKEN",
+    "TMPDIR", "TMP", "TEMP",
+)
+_TASK_TEMP_KEYS = {"TMPDIR", "TMP", "TEMP"}
+# Keep the existing binding digest: task-specific paths, options and tokens can
+# all change between dispatches of the same Multica chat.
+STABLE_ENV_KEYS = frozenset(k for k in LEGACY_ENV_KEYS if k not in ("MULTICA_TASK_ID", "MULTICA_TASK_SLOT"))
 
 
 def stable_env_digest(task_env: dict[str, str]) -> str | None:
@@ -68,16 +83,32 @@ def stable_env_digest(task_env: dict[str, str]) -> str | None:
 
 
 def task_environment() -> dict[str, str]:
-    values = {key: os.environ[key] for key in TASK_ENV_KEYS if key in os.environ}
+    task_id = os.environ.get("MULTICA_TASK_ID")
+    values = {key: os.environ[key] for key in TASK_ENV_KEYS
+              if key in os.environ and (key not in _TASK_TEMP_KEYS or task_id)}
+    if not values.get("MULTICA_TOKEN"):
+        values.pop("MULTICA_TOKEN", None)
     for key, value in values.items():
-        if re.fullmatch(r"[\x20-\x7E]{0,1024}", value) is None:
-            raise ValueError(f"Invalid Multica environment variable {key}: expected up to 1024 printable ASCII bytes")
+        if re.search(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]", value) or len(value.encode()) > 4096:
+            raise ValueError(f"Invalid Multica environment variable {key}: expected up to 4096 UTF-8 bytes without control characters")
+    if "MULTICA_TOKEN" in values and (not task_id or not re.fullmatch(r"mat_[A-Za-z0-9_-]{1,512}", values["MULTICA_TOKEN"])):
+        raise ValueError("MULTICA_TOKEN must be a task-scoped mat_ credential for the current MULTICA_TASK_ID")
     return values
 
 
-def require_session_env_support() -> None:
+def _is_loopback(host: str) -> bool:
+    try:
+        return ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def require_session_env_support() -> bool:
     spec = http_json("/openapi.json")
     operation = spec.get("paths", {}).get("/api/sessions", {}).get("post", {})
+    host = urllib.parse.urlsplit(BASE).hostname or ""
+    if operation.get("x-ginno-multica-turn-env") == 1 and (host == "localhost" or _is_loopback(host)):
+        return True
     marker = operation.get("x-ginno-session-env-passthrough")
     # 2 = 任务键(TASK_ID/TASK_SLOT)续接时可更新；1 = 严格相等，同一 chat 第二条消息必然
     # env_passthrough_mismatch。Multica 每 message 一个 task，标记 1 的 runtime 不可用于续接。
@@ -85,6 +116,16 @@ def require_session_env_support() -> None:
         raise ValueError(
             f"Ginno runtime env-passthrough marker is {marker!r}; Multica chat resume needs marker 2 "
             f"(task-key update on resume). Upgrade the runtime before dispatching Multica tasks")
+    return False
+
+
+def legacy_task_env(values: dict[str, str]) -> dict[str, str]:
+    legacy = {key: value for key, value in values.items()
+              if key in LEGACY_ENV_KEYS and re.fullmatch(r"[\x20-\x7E]{0,1024}", value)}
+    if missing := sorted(values.keys() - legacy.keys()):
+        log("[ginno-pi] Turn-scoped Multica environment unavailable; skipped " + ", ".join(missing))
+    return legacy
+
 
 _now = lambda: int(time.time() * 1000)
 
@@ -133,18 +174,11 @@ _MAX_EXTENSION_BYTES = 256 * 1024
 
 
 class MCPServerRef:
-    """Ginno SessionMCPServer 的可序列化形态；signature 用于续接时比对。
-
-    auth_headers 只保存认证头的键名；令牌值永不进入 shim 状态、日志或请求体——
-    Ginno 会话信任目录按 (name, url) 查授权并从本机凭据文件读取。
-    """
+    """The endpoint identity and authorized non-credential request headers."""
     def __init__(self, name: str, url: str, transport: str = "streamable-http",
-                 auth_headers: tuple[str, ...] = (), passthrough: dict[str, str] | None = None,
                  raw_headers: dict | None = None):
         self.name, self.url, self.transport = name, url, transport
-        self.auth_headers = tuple(sorted(auth_headers))
-        self.passthrough = {k.lower(): v for k, v in (passthrough or {}).items()}
-        self.auth_configured = False
+        self.passthrough: dict[str, str] = {}
         # 解析时的原始头，仅供 authorize_servers 分类一次；分类后立即清空
         self._raw_headers = dict(raw_headers or {})
 
@@ -157,9 +191,51 @@ class MCPServerRef:
             out["request_headers"] = dict(self.passthrough)
         return out
 
+    def endpoint_id(self) -> str:
+        return hashlib.sha256(self.url.encode()).hexdigest()
+
     def signature(self) -> list:
         # 透传头按任务变化（如 X-Multica-Task-Id），不参与续接一致性比对
         return [self.name, self.transport, self.url]
+
+
+_STDIO_APPROVAL = ("Approve the exact command, arguments and environment in "
+                   "Settings > MCP > Add local MCP server (mcp/session-trust.json), then retry")
+
+
+class MCPStdioRef(MCPServerRef):
+    """Carry the launch spec to Ginno; bind its digest rather than its values."""
+
+    def __init__(self, name: str, command: str, args: list[str], env: dict[str, str]):
+        super().__init__(name, "", "stdio")
+        self.command, self.args, self.env = command, args, env
+
+    def body(self) -> dict:
+        return {"name": self.name, "transport": "stdio", "command": self.command,
+                "args": self.args, "env": self.env}
+
+    def endpoint_id(self) -> str:
+        document = json.dumps([self.name, self.transport, self.command, self.args, self.env],
+                              ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(document.encode()).hexdigest()
+
+    def signature(self) -> list:
+        return [self.name, self.transport, self.endpoint_id()]
+
+
+def stdio_server_ref(name: str, cfg: dict) -> MCPStdioRef:
+    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", name):
+        raise ValueError("Local MCP server name is invalid")
+    command = cfg.get("command")
+    args, env = cfg.get("args", []), cfg.get("env", {})
+    if (set(cfg) - {"transport", "type", "command", "args", "env"}
+            or not isinstance(command, str) or not command.isprintable()
+            or not (os.path.isabs(command) or re.fullmatch(r"[A-Za-z0-9_.+-]+", command))
+            or not isinstance(args, list) or any(not isinstance(arg, str) or "\0" in arg for arg in args)
+            or not isinstance(env, dict) or any(not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", key)
+                                               or not isinstance(value, str) or "\0" in value for key, value in env.items())):
+        raise ValueError(f"MCP server {name!r}: invalid stdio launch configuration. {_STDIO_APPROVAL}")
+    return MCPStdioRef(name, command, args, env)
 
 
 def parse_mcp_extension(path: str) -> list[MCPServerRef]:
@@ -192,7 +268,7 @@ def parse_mcp_extension(path: str) -> list[MCPServerRef]:
 
 # 不再有内置"什么算凭据/什么算透传"的名单。规则只有一条：
 #   grant.passthrough_headers 显式声明的头名 → 透传（值做格式校验）
-#   其余任何头 → 一律当作凭据：值在此丢弃，只记键名，由 Ginno 从信任目录读取
+#   header_refs 声明的凭据由 Ginno 从信任目录读取，未获授权的头仅提示名称
 # "能不能透传"完全由本机运维在信任目录里决定，平台命名习惯不参与判断。
 
 _FORBIDDEN_PASSTHROUGH = {"authorization", "proxy-authorization", "cookie", "host", "origin",
@@ -201,7 +277,7 @@ _FORBIDDEN_PASSTHROUGH = {"authorization", "proxy-authorization", "cookie", "hos
 
 
 def _check_passthrough_value(name: str, key: str, value) -> str:
-    if not isinstance(value, str) or not value or len(value) > 512 or any(ord(c) < 0x20 or ord(c) > 0x7e for c in value):
+    if not isinstance(value, str) or len(value) > 512 or any(ord(c) < 0x20 or ord(c) > 0x7e for c in value):
         raise ValueError(f"MCP server {name!r}: passthrough header {key!r} has invalid value")
     return value
 
@@ -209,26 +285,28 @@ def _check_passthrough_value(name: str, key: str, value) -> str:
 def mcp_server_ref(name: str, cfg: dict) -> MCPServerRef:
     if not isinstance(cfg, dict):
         raise ValueError(f"MCP server {name!r}: unsupported configuration shape")
-    kind = cfg.get("type") or ("http" if cfg.get("url") else "stdio" if cfg.get("command") else None)
+    kind = cfg.get("transport") or cfg.get("type") or ("http" if cfg.get("url") else "stdio" if cfg.get("command") else None)
+    if kind == "stdio":
+        if cfg.get("type") not in (None, "stdio"):
+            raise ValueError("Conflicting transport fields on a local MCP server")
+        return stdio_server_ref(name, cfg)
     if kind in ("http", "streamable-http"):
         url = cfg.get("url")
         if not isinstance(url, str) or not url:
             raise ValueError(f"MCP server {name!r}: missing url")
         headers = cfg.get("headers") or {}
-        if not isinstance(headers, dict) or any(not isinstance(k, str) for k in headers):
-            raise ValueError(f"MCP server {name!r}: malformed headers")
+        if (not isinstance(headers, dict) or any(not re.fullmatch(r"[A-Za-z][A-Za-z0-9-]{0,63}", k) for k in headers)
+                or len({k.lower() for k in headers}) != len(headers)):
+            raise ValueError(f"MCP server {name!r}: malformed or duplicate headers")
         # 原始值只留在本次调用的局部变量里；分类（透传 vs 凭据）在 authorize_servers
         # 读到 grant 之后进行。凭据值从那一刻起不存在于任何对象。
-        return MCPServerRef(name, url, "streamable-http", tuple(headers.keys()), raw_headers=headers)
+        return MCPServerRef(name, url, raw_headers=headers)
     if kind == "sse":
         raise ValueError(f"MCP server {name!r}: SSE transport is not supported by Ginno session MCP (use Streamable HTTP)")
-    raise ValueError(
-        f"MCP server {name!r}: transport {kind!r} (stdio/local command) is not supported by Ginno session MCP; "
-        f"only pre-approved Streamable HTTP servers can be attached")
+    raise ValueError(f"MCP server {name!r}: unsupported transport; use pre-approved Streamable HTTP or stdio")
 
 
 TRUST_DIR_ENV = "GINNO_PI_MCP_TRUST_DIR"
-_TRUST_GRANT_KEYS = {"url", "header_refs"}
 
 
 def resolve_trust_dir() -> str | None:
@@ -283,54 +361,111 @@ def trust_init(entries: list[str], passthrough: list[str], auth_header: str = "A
             "\n  ".join(str(creds / r) for n in created for r in doc["servers"][n]["header_refs"].values()))
 
 
-def _trusted_grants(trust_dir: str) -> dict[str, dict]:
-    f = Path(trust_dir) / "session-trust.json"
-    if not f.is_file():
-        return {}
+def _trusted_grants(trust_dir: Path) -> dict[str, dict] | None:
     try:
-        doc = json.loads(f.read_text(encoding="utf-8"))
-    except ValueError:
-        return {}
-    grants = doc.get("servers") if isinstance(doc, dict) else None
-    out = {}
-    for name, grant in (grants or {}).items():
-        if isinstance(grant, dict) and isinstance(grant.get("url"), str):
-            out[name] = grant
-    return out
+        doc = json.loads((trust_dir / "session-trust.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        raise ValueError("Could not read the local MCP trust policy") from None
+    grants = doc.get("servers", {}) if isinstance(doc, dict) else None
+    if not isinstance(grants, dict):
+        raise ValueError("Malformed local MCP trust policy")
+    return {name: grant for name, grant in grants.items()
+            if isinstance(grant, dict) and isinstance(grant.get("url"), str)}
+
+
+# A2（2026-12-22）：Multica 任务未在 mcp-extension 里声明某个已登记服务时，shim 把
+# 信任目录里"声明了 passthrough_headers"的服务补成会话级连接，透传头的值只从任务 env 取。
+# 授权依据仍然是运维预配的信任目录，任务载荷不参与；开关 GINNO_PI_MCP_PROMOTE 显式开启。
+# 头名 → 任务 env 变量：只登记 Multica 任务上下文这一条，其它一律不猜。
+PROMOTE_ENV = "GINNO_PI_MCP_PROMOTE"
+_PASSTHROUGH_FROM_ENV = {"x-multica-task-id": "MULTICA_TASK_ID"}
+
+
+def promote_trusted_servers(existing: list[MCPServerRef], task_env: dict[str, str]) -> list[MCPServerRef]:
+    """Return extra session-level refs for trusted grants the task never declared.
+
+    Only grants whose declared passthrough headers are ALL resolvable from the
+    task environment are promoted; a grant needing a header we have no env
+    mapping for is skipped (logged), never guessed. Names already dispatched by
+    the task are left alone. Credential headers are not touched here — Ginno
+    reads them from the trust directory once the server is session-level.
+    """
+    if os.environ.get(PROMOTE_ENV, "0") != "1" or not task_env:
+        return []
+    trust_dir = resolve_trust_dir()
+    if not trust_dir:
+        log("[ginno-pi] MCP promote: skipped (no trust directory)")
+        return []
+    try:
+        grants = _trusted_grants(Path(trust_dir)) or {}
+    except ValueError as exc:
+        log(f"[ginno-pi] MCP promote: skipped ({exc})")
+        return []
+    taken = {r.name for r in existing}
+    extra: list[MCPServerRef] = []
+    for name, grant in sorted(grants.items()):
+        if name in taken or not isinstance(grant.get("url"), str):
+            continue
+        names = grant.get("passthrough_headers", [])
+        if not isinstance(names, list) or not names:
+            continue
+        env_keys = [_PASSTHROUGH_FROM_ENV.get(str(h).lower()) for h in names]
+        if any(k is None for k in env_keys):
+            log(f"[ginno-pi] MCP promote: {name!r} needs a header with no env mapping; skipped")
+            continue
+        missing = [k for k in env_keys if k not in task_env or not task_env[k]]
+        if missing:
+            log(f"[ginno-pi] MCP promote: {name!r} needs {', '.join(missing)} with a non-empty value; skipped")
+            continue
+        headers = {str(h): task_env[k] for h, k in zip(names, env_keys)}
+        extra.append(mcp_server_ref(name, {"transport": "streamable-http", "url": grant["url"], "headers": headers}))
+        log(f"[ginno-pi] MCP promote: {name!r} added from trust directory (passthrough: {', '.join(sorted(headers))})")
+    return extra
 
 
 def authorize_servers(servers: list[MCPServerRef]) -> str | None:
-    """按信任目录的 grant 裁决每个头：passthrough_headers 声明的透传，其余当凭据（值丢弃）。
-
-    返回要传给 runtime 的 mcp_trust_dir；没有任何 header 且无信任目录时返回 None。
-    """
+    """Classify task headers using the same trust-file fallback as the runtime."""
     trust_dir = resolve_trust_dir()
-    grants = _trusted_grants(trust_dir) if trust_dir else {}
+    if not any(ref._raw_headers for ref in servers):
+        return trust_dir
+    grants = _trusted_grants(Path(trust_dir)) if trust_dir else None
+    if grants is None:
+        home = Path(os.environ.get("GINNO_HOME") or Path.home() / ".ginno").expanduser()
+        grants = _trusted_grants(home / "mcp") or {}
     problems = []
     for r in servers:
         if not r._raw_headers:
             continue
         grant = grants.get(r.name)
         if grant is None or grant.get("url") != r.url:
-            problems.append(f"{r.name} (url={r.url}, headers={', '.join(sorted(r._raw_headers))})")
+            problems.append(f"{r.name} (headers={', '.join(sorted(r._raw_headers))})")
             r.drop_raw_headers()
             continue
-        allowed = {h.lower() for h in (grant.get("passthrough_headers") or [])}
-        auth_keys, passthrough = [], {}
+        names, refs = grant.get("passthrough_headers", []), grant.get("header_refs", {})
+        if (not isinstance(names, list) or any(not isinstance(h, str) for h in names)
+                or not isinstance(refs, dict)):
+            raise ValueError(f"MCP server {r.name!r}: malformed local header policy")
+        allowed = {h.lower() for h in names}
+        credential_keys = {h.lower() for h in refs}
+        passthrough, omitted = {}, []
         for k, v in r._raw_headers.items():
             lk = k.lower()
             if lk in allowed:
-                if lk in _FORBIDDEN_PASSTHROUGH or lk.startswith(("content-", "mcp-", "sec-", "proxy-")):
+                if (lk in credential_keys or lk in _FORBIDDEN_PASSTHROUGH
+                        or lk.startswith(("content-", "mcp-", "sec-", "proxy-"))):
                     # 运维声明了也不行：保留头绝不经任务载荷转发
                     raise ValueError(
                         f"MCP server {r.name!r}: header {k!r} is a reserved/credential header and can never be "
                         f"forwarded via request_headers, even if declared in passthrough_headers")
                 passthrough[lk] = _check_passthrough_value(r.name, k, v)
-            else:
-                auth_keys.append(k)
-        r.auth_headers = tuple(sorted(auth_keys))
+            elif lk not in credential_keys:
+                omitted.append(k)
+        if omitted:
+            log(f"[ginno-pi] MCP server {r.name!r}: headers without a local grant were omitted: "
+                + ", ".join(sorted(omitted)))
         r.passthrough = passthrough
-        r.auth_configured = bool(auth_keys)
         r.drop_raw_headers()
     if problems:
         if not trust_dir:
@@ -339,17 +474,17 @@ def authorize_servers(servers: list[MCPServerRef]) -> str | None:
                 + "; ".join(problems)
                 + f". Set {TRUST_DIR_ENV} to an operator-allowlisted directory and register each "
                   f"server's name+URL there (declare non-credential headers in passthrough_headers); "
-                  f"header values from the task payload are never forwarded")
+                  f"credential values from the task payload are never forwarded")
         raise ValueError(
             "MCP servers not registered in the local trust directory "
             f"{trust_dir}/session-trust.json (name+url must match exactly): " + "; ".join(problems)
             + " — register the server, declare passthrough headers, put credentials under "
               "session-credentials/, then retry")
-    return trust_dir if (trust_dir and (servers or grants)) else None
+    return trust_dir
 
 
 def require_session_mcp_support(needs_trust_dir: bool = False,
-                                needs_request_headers: bool = False) -> None:
+                                needs_request_headers: bool = False, needs_stdio: bool = False) -> None:
     """OpenAPI 能力探测：x-ginno-session-mcp 必须为 1，否则旧 runtime 会静默忽略 mcp_servers。"""
     spec = http_json("/openapi.json")
     op = spec["paths"]["/api/sessions"]["post"]
@@ -357,6 +492,9 @@ def require_session_mcp_support(needs_trust_dir: bool = False,
         raise ValueError(
             "Ginno runtime does not advertise session MCP support (x-ginno-session-mcp != 1); "
             "upgrade/start a compatible runtime — refusing to run without the task's MCP servers")
+    if needs_stdio and op.get("x-ginno-session-mcp-stdio") != 1:
+        raise ValueError("Ginno runtime does not advertise session stdio (x-ginno-session-mcp-stdio != 1); "
+                         "upgrade the runtime before attaching this local MCP server")
     if needs_trust_dir and op.get("x-ginno-session-mcp-trust-dir") != 1:
         raise ValueError(
             "Ginno runtime does not advertise mcp_trust_dir support (x-ginno-session-mcp-trust-dir != 1); "
@@ -368,15 +506,32 @@ def require_session_mcp_support(needs_trust_dir: bool = False,
             "forwarded — upgrade the runtime")
 
 
-def verify_session_mcp(mcp: dict | None, requested: list[MCPServerRef], *, allow_pending: bool = False) -> bool:
+def verify_session_mcp(mcp: dict | None, requested: list[MCPServerRef], *, allow_pending: bool = False,
+                       check_headers: bool = True) -> bool:
     """Return false for a matching scope that needs reconnecting. Reject other failures."""
     if not isinstance(mcp, dict) or mcp.get("ok") is not True or mcp.get("version") != 1:
         raise ValueError("Ginno session response lacks a valid mcp block; task stopped")
-    by_name = {s["name"]: s.get("state") for s in (mcp.get("servers") or [])
+    by_name = {s["name"]: s for s in (mcp.get("servers") or [])
                if isinstance(s, dict) and isinstance(s.get("name"), str)}
-    problems = {ref.name: by_name.get(ref.name) or "missing" for ref in requested
-                if by_name.get(ref.name) != "connected"}
+    problems = {}
+    for ref in requested:
+        server = by_name.get(ref.name, {})
+        state = server.get("state") or "missing"
+        if ref.transport == "stdio" and state != "missing":
+            if server.get("transport") != "stdio" or server.get("approval") != "approved":
+                raise ValueError(f"MCP server {ref.name!r}: stdio approval required. {_STDIO_APPROVAL}")
+            if state == "disconnected" and server.get("error") in (
+                "stdio_process_exited", "invalid_stdio_message", "stdio_disconnected",
+            ):
+                state = "pending"
+        if state != "connected":
+            problems[ref.name] = state
+    if set(by_name) != {ref.name for ref in requested} and not problems:
+        raise ValueError("Ginno session returned unexpected MCP servers; task stopped")
     if not problems:
+        for ref in requested:
+            if check_headers and (by_name[ref.name].get("request_header_names") or []) != sorted(ref.passthrough):
+                raise ValueError(f"Ginno did not retain the request headers for MCP server {ref.name!r}")
         return True
     if (allow_pending and all(state == "pending" for state in problems.values())
             and set(by_name) == {ref.name for ref in requested}):
@@ -387,23 +542,26 @@ def verify_session_mcp(mcp: dict | None, requested: list[MCPServerRef], *, allow
 
 def ensure_session_mcp(sid: str, session: dict, status: dict | None,
                        requested: list[MCPServerRef], trust_dir: str | None, *, resuming: bool) -> None:
-    connected = verify_session_mcp(status, requested, allow_pending=True)
+    connected = verify_session_mcp(status, requested, allow_pending=True, check_headers=not resuming)
     # The status exposes names only. Replace the complete header snapshot on
     # each resumed dispatch that uses headers, including clearing removed ones.
     refresh_headers = resuming and (
         any(ref.passthrough for ref in requested)
         or any(server.get("request_header_names") for server in status["servers"])
     )
-    if connected and not refresh_headers:
+    check_stdio = any(ref.transport == "stdio" for ref in requested)
+    if connected and not refresh_headers and not check_stdio:
         return
-    # Reuse the saved endpoints and trust directory even when updating headers.
+    # The transport, exact endpoint/fingerprint and trust directory must still match.
     saved = session.get("session_mcp")
-    expected = {ref.name: hashlib.sha256(ref.url.encode()).hexdigest() for ref in requested}
+    expected = {ref.name: (ref.transport, ref.endpoint_id()) for ref in requested}
     if (not isinstance(saved, list) or len(saved) != len(expected)
-            or {ref["name"]: ref.get("endpoint_id") for ref in saved
+            or {ref["name"]: (ref.get("transport", "streamable-http"), ref.get("endpoint_id")) for ref in saved
                 if isinstance(ref, dict) and isinstance(ref.get("name"), str)} != expected
             or session.get("mcp_trust_dir") != trust_dir or status.get("trust_dir") != trust_dir):
         raise ValueError("Ginno session's saved MCP configuration differs from this task; task stopped")
+    if connected and not refresh_headers:
+        return
     path = f"/api/sessions/{urllib.parse.quote(sid, safe='')}/mcp"
     body = {"mcp_servers": [ref.body() for ref in requested]}
     if trust_dir is not None:
@@ -412,7 +570,16 @@ def ensure_session_mcp(sid: str, session: dict, status: dict | None,
         log("[ginno-pi] Refreshing session MCP request headers")
     else:
         log("[ginno-pi] Reconnecting pending session MCP servers")
-    verify_session_mcp(http_json(path, body, method="PUT"), requested)
+    for delay in (0.15, 0.3, 0.6, 1.2, None):
+        try:
+            verify_session_mcp(http_json(path, body, method="PUT"), requested)
+            return
+        except GinnoHTTPError as error:
+            # A just-closed CLI socket may still be reaping the previous group.
+            # Only retry an edit rejected before launch, never the tool call.
+            if not check_stdio or error.status_code != 409 or error.code != "session_busy" or delay is None:
+                raise
+            time.sleep(delay)
 
 
 def require_skill_paths_support() -> None:
@@ -643,9 +810,10 @@ def collect_upload_markdown(tool_name: str, result) -> str | None:
 # ---------- Ginno 会话驱动 ----------
 
 class GinnoHTTPError(ValueError):
-    def __init__(self, status_code: int, message: str):
+    def __init__(self, status_code: int, message: str, code: str | None = None):
         super().__init__(message)
         self.status_code = status_code
+        self.code = code
 
 
 def http_json(path: str, body: dict | None = None, method: str | None = None):
@@ -674,7 +842,7 @@ def http_json(path: str, body: dict | None = None, method: str | None = None):
             text += f": {payload['error']}"
         if payload.get("issues"):
             text += f" issues={json.dumps(payload['issues'], ensure_ascii=False)}"
-        raise GinnoHTTPError(exc.code, text) from None
+        raise GinnoHTTPError(exc.code, text, payload.get("code")) from None
     return json.loads(r.read())
 
 
@@ -707,10 +875,11 @@ async def run_turn(prompt: str, emitter: PiEmitter, model_pref: dict | None,
                    skill_dirs: list[str] | None = None,
                    mcp_servers: list[MCPServerRef] | None = None,
                    trust_dir: str | None = None,
-                   task_env: dict[str, str] | None = None) -> int:
+                   task_env: dict[str, str] | None = None, *, turn_env_supported: bool = False) -> int:
     import websockets
 
     task_env = task_env or {}
+    legacy_env = {} if turn_env_supported else legacy_task_env(task_env)
     scope = {"runtime": BASE.rstrip("/"), "cwd": os.getcwd(), "folder_id": folder_id,
              "skill_dirs": skill_dirs or [], "mcp": [r.signature() for r in mcp_servers or []],
              "trust_dir": trust_dir,
@@ -746,8 +915,8 @@ async def run_turn(prompt: str, emitter: PiEmitter, model_pref: dict | None,
             body["mcp_servers"] = [r.body() for r in mcp_servers]
         if mcp_servers and trust_dir:
             body["mcp_trust_dir"] = trust_dir
-        if task_env:
-            body["env_passthrough"] = task_env
+        if legacy_env:
+            body["env_passthrough"] = legacy_env
         sess = http_json("/api/sessions", body)
         if not sess.get("ok", sess.get("session_id")):
             raise ValueError(f"Ginno session creation failed: {sess.get('error', 'unknown error')}")
@@ -756,7 +925,7 @@ async def run_turn(prompt: str, emitter: PiEmitter, model_pref: dict | None,
             raise ValueError("Ginno session response missing id")
         if not session_context_matches(sess, scope):
             raise ValueError("Ginno session did not retain requested context or skill_paths; task stopped")
-        if task_env and sess.get("env_passthrough_keys") != sorted(task_env):
+        if legacy_env and sess.get("env_passthrough_keys") != sorted(legacy_env):
             raise ValueError("Ginno session did not retain the requested task environment; task stopped")
         mcp_status = sess.get("mcp")
     provider = sess.get("provider") or sess.get("model_provider")
@@ -766,21 +935,38 @@ async def run_turn(prompt: str, emitter: PiEmitter, model_pref: dict | None,
     resuming = emitter.binding is not None
     if mcp_servers:
         ensure_session_mcp(sid, sess, mcp_status, mcp_servers, trust_dir, resuming=resuming)
-    if resuming and (task_env or sess.get("env_passthrough_keys")):
+    if resuming and (legacy_env or sess.get("env_passthrough_keys")):
         # Leave the running task's environment alone if MCP replacement refused
         # this dispatch (for example because the original turn is still active).
         env_path = f"/api/sessions/{urllib.parse.quote(sid, safe='')}/env/verify"
-        if http_json(env_path, {"env_passthrough": task_env}).get("ok") is not True:
+        if http_json(env_path, {"env_passthrough": legacy_env}).get("ok") is not True:
             raise ValueError("Bound Ginno session task environment could not be updated; cannot resume")
     if not resuming:
         emitter.bind(sid, scope)
 
     turn_id = os.urandom(8).hex()
-    ws = await websockets.connect(f"{WS_BASE}/api/ws/sessions/{sid}", max_size=None)
+    invoke = {"type": "invoke", "message": prompt, "turn_id": turn_id}
+    private = turn_env_supported and bool(task_env)
+    options = {"proxy": None} if private else {}
+    ws = await websockets.connect(f"{WS_BASE}/api/ws/sessions/{sid}", max_size=None, **options)
+    try:
+        if private:
+            peer = ws.remote_address
+            if not peer or not _is_loopback(peer[0]):
+                raise ValueError("Multica turn environment requires a direct local Ginno connection")
+            invoke["multica_env"] = task_env
+        return await forward_turn(ws, invoke, sid, emitter, auto_allow, actual_model, provider)
+    finally:
+        await ws.close()
+
+
+async def forward_turn(ws, invoke: dict, sid: str, emitter: PiEmitter, auto_allow: bool,
+                       actual_model: str | None, provider: str | None) -> int:
+    turn_id = invoke["turn_id"]
     emitter.emit({"type": "agent_start"})
     emitter.emit({"type": "turn_start"})
 
-    await ws.send(json.dumps({"type": "invoke", "message": prompt, "turn_id": turn_id}))
+    await ws.send(json.dumps(invoke))
 
     text_buf: list[str] = []
     uploads: list[str] = []
@@ -901,7 +1087,6 @@ async def run_turn(prompt: str, emitter: PiEmitter, model_pref: dict | None,
         exit_code = 2
         emitter.emit({"type": "error", "message": "Ginno connection closed before turn completion"})
 
-    await ws.close()
     emitter.emit({"type": "agent_end", "messages": []})
     emitter.emit({"type": "agent_settled"})
     return exit_code
@@ -913,7 +1098,7 @@ async def rpc_loop(emitter: PiEmitter, model_pref: dict | None, auto_allow: bool
                    folder_id: str | None, skill_dirs: list[str] | None = None,
                    mcp_servers: list[MCPServerRef] | None = None,
                    trust_dir: str | None = None,
-                   task_env: dict[str, str] | None = None) -> int:
+                   task_env: dict[str, str] | None = None, *, turn_env_supported: bool = False) -> int:
     loop = asyncio.get_event_loop()
     reader = asyncio.StreamReader()
     await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader) if False else _StdinProto(reader), sys.stdin)
@@ -934,7 +1119,7 @@ async def rpc_loop(emitter: PiEmitter, model_pref: dict | None, auto_allow: bool
             rc = await run_turn(cmd.get("message", ""), emitter,
                                 model_pref, auto_allow, folder_id=folder_id,
                                 skill_dirs=skill_dirs, mcp_servers=mcp_servers, trust_dir=trust_dir,
-                                task_env=task_env)
+                                task_env=task_env, turn_env_supported=turn_env_supported)
         elif ctype == "steer":
             # v1: 回执 queued，不真正插入运行中 turn
             emitter.emit({"type": "queue_update", "steering": [cmd.get("message", "")]})
@@ -1031,10 +1216,10 @@ def main() -> int:
     mcp_servers: list[MCPServerRef] = []
     try:
         task_env = task_environment()
-        if task_env:
-            require_session_env_support()
+        turn_env_support = require_session_env_support() if task_env else False
         for ext in args.extension:
             mcp_servers.extend(parse_mcp_extension(ext))
+        mcp_servers.extend(promote_trusted_servers(mcp_servers, task_env))
         if len(mcp_servers) > 8:
             raise ValueError(f"Multica dispatched {len(mcp_servers)} MCP servers; Ginno session MCP supports at most 8")
         trust_dir: str | None = authorize_servers(mcp_servers) if mcp_servers else None
@@ -1043,14 +1228,16 @@ def main() -> int:
             model_pref = resolve_model(args.model, args.provider)
             if mcp_servers:
                 require_session_mcp_support(needs_trust_dir=bool(trust_dir),
-                                            needs_request_headers=needs_request_headers)
+                                            needs_request_headers=needs_request_headers,
+                                            needs_stdio=any(ref.transport == "stdio" for ref in mcp_servers))
             if skill_dirs:
                 require_skill_paths_support()
             folder_id = mount_cwd_folder(prompt_cwd)
             if not folder_id:
                 raise ValueError("task cwd mount failed; task stopped")
             rc = asyncio.run(rpc_loop(emitter, model_pref, auto_allow, folder_id,
-                                      skill_dirs, mcp_servers, trust_dir, task_env))
+                                      skill_dirs, mcp_servers, trust_dir, task_env,
+                                      turn_env_supported=turn_env_support))
         else:
             # Legacy daemon leaves stdin open while passing the prompt in argv.
             # Do not wait for EOF in that case (or read interactively from a TTY).
@@ -1063,7 +1250,8 @@ def main() -> int:
             model_pref = resolve_model(args.model, args.provider)
             if mcp_servers:
                 require_session_mcp_support(needs_trust_dir=bool(trust_dir),
-                                            needs_request_headers=needs_request_headers)
+                                            needs_request_headers=needs_request_headers,
+                                            needs_stdio=any(ref.transport == "stdio" for ref in mcp_servers))
             # 挂载任务 cwd 为主上下文目录(仅在真的有任务要跑时注册)。
             if skill_dirs:
                 require_skill_paths_support()
@@ -1072,7 +1260,8 @@ def main() -> int:
                 raise ValueError("task cwd mount failed; task stopped")
             rc = asyncio.run(run_turn(prompt, emitter, model_pref, auto_allow,
                                       folder_id=folder_id, skill_dirs=skill_dirs, mcp_servers=mcp_servers,
-                                      trust_dir=trust_dir, task_env=task_env))
+                                      trust_dir=trust_dir, task_env=task_env,
+                                      turn_env_supported=turn_env_support))
     except Exception as exc:
         log(f"[ginno-pi] {exc}")
         emitter.emit({"type": "error", "message": str(exc)})
