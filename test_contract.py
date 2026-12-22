@@ -18,7 +18,7 @@ from unittest.mock import patch
 
 def openapi(properties=None):
     return {
-        'paths': {'/api/sessions': {'post': {'x-ginno-session-mcp': 1, 'x-ginno-session-mcp-trust-dir': 1, 'x-ginno-session-mcp-request-headers': 1, 'x-ginno-session-env-passthrough': 2, 'requestBody': {'content': {
+        'paths': {'/api/sessions': {'post': {'x-ginno-session-mcp': 1, 'x-ginno-session-mcp-stdio': 1, 'x-ginno-session-mcp-trust-dir': 1, 'x-ginno-session-mcp-request-headers': 1, 'x-ginno-session-env-passthrough': 2, 'requestBody': {'content': {
             'application/json': {'schema': {'$ref': '#/components/schemas/CreateSessionRequest'}}
         }}}}},
         'components': {'schemas': {'CreateSessionRequest': {'type': 'object', 'properties':
@@ -61,12 +61,21 @@ class ContractTests(unittest.TestCase):
         task_env = patch.dict(os.environ)
         task_env.start()
         self.addCleanup(task_env.stop)
-        for name in self.ns['TASK_ENV_KEYS']:
+        for name in (*self.ns['TASK_ENV_KEYS'], 'GINNO_PI_MCP_TRUST_DIR'):
             os.environ.pop(name, None)
+        os.environ['GINNO_HOME'] = str(self.home / 'ginno')
+        self.ws_peer = ('127.0.0.1', 8787)
+        self.ws_options = []
+
         def mcp_result(requested, trust_dir=None):
             result = {'ok': True, 'version': 1, 'servers': [
                 {'name': r['name'], 'state': self.mcp_state, 'tools': [],
                  'request_header_names': sorted(r.get('request_headers') or {})} for r in requested]}
+            for row, ref in zip(result['servers'], requested):
+                if ref['transport'] == 'stdio':
+                    row.update(transport='stdio', approval='approved')
+                    if row['state'] == 'disconnected':
+                        row['error'] = 'stdio_process_exited'
             if trust_dir:
                 result['trust_dir'] = trust_dir
             return result
@@ -74,6 +83,10 @@ class ContractTests(unittest.TestCase):
         owner = self
 
         class WS:
+            @property
+            def remote_address(self):
+                return owner.ws_peer
+
             async def send(self, text):
                 payload = json.loads(text)
                 owner.ws_requests.append(payload)
@@ -97,6 +110,7 @@ class ContractTests(unittest.TestCase):
         async def connect(url, **kwargs):
             self.assertEqual(url, self.ns['WS_BASE'] + '/api/ws/sessions/' + self.session['id'])
             self.ws_urls.append(url)
+            self.ws_options.append(kwargs)
             return WS()
         self.ws_module = types.SimpleNamespace(connect=connect)
 
@@ -133,8 +147,12 @@ class ContractTests(unittest.TestCase):
             trust_dir = body.get('mcp_trust_dir')
             result['mcp'] = self.mcp_result(refs, trust_dir)
             result['session_mcp'] = [
-                {'name': ref['name'], 'endpoint_id': hashlib.sha256(ref['url'].encode()).hexdigest()}
-                for ref in refs
+                ({'name': ref['name'], 'endpoint_id': hashlib.sha256(ref['url'].encode()).hexdigest()}
+                 if ref['transport'] != 'stdio' else {
+                    'name': ref['name'], 'transport': 'stdio', 'endpoint_id': hashlib.sha256(json.dumps(
+                        [ref['name'], 'stdio', ref['command'], ref['args'], ref['env']],
+                        ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()).hexdigest(),
+                 }) for ref in refs
             ]
             if trust_dir:
                 result['mcp_trust_dir'] = trust_dir
@@ -347,6 +365,53 @@ class ContractTests(unittest.TestCase):
         headers = [json.loads(l) for l in (self.home / 'pi.jsonl').read_text().splitlines() if json.loads(l)['type'] == 'session']
         self.assertEqual(len(headers), 1)
 
+    def test_current_runtime_gets_the_full_environment_only_in_each_local_turn(self):
+        self.schema['paths']['/api/sessions']['post']['x-ginno-multica-turn-env'] = 1
+        transcript = self.home / 'pi.jsonl'
+        args = ['--session', str(transcript)]
+        first = {
+            'MULTICA_TASK_ID': 'fixture-first', 'MULTICA_TOKEN': 'mat_fixture_credential_one',
+            'MULTICA_AGENT_NAME': '测试代理', 'MULTICA_CLI_PATH': '/tmp/multica-fixture',
+            'MULTICA_TASK_CONFIG_ROOT': '/tmp/任务一', 'TMPDIR': '/tmp/任务一/tmp',
+            'MULTICA_QUICK_CREATE_ATTACHMENT_IDS': '["fixture-attachment"]',
+        }
+        second = {**first, 'MULTICA_TASK_ID': 'fixture-second', 'MULTICA_TOKEN': 'mat_fixture_credential_two',
+                  'MULTICA_TASK_CONFIG_ROOT': '/tmp/任务二', 'TMPDIR': '/tmp/任务二/tmp',
+                  'MULTICA_AUTOPILOT_RUN_ID': 'fixture-autopilot-run'}
+        del second['MULTICA_QUICK_CREATE_ATTACHMENT_IDS']
+        for environment in (first, second):
+            with patch.dict(os.environ, {**environment, 'MULTICA_UNLISTED': 'not forwarded'}):
+                self.assertEqual(self.invoke(args, 'task'), 0)
+        self.assertEqual([call['multica_env'] for call in self.invokes], [first, second])
+        self.assertEqual([call['proxy'] for call in self.ws_options], [None, None])
+        self.assertEqual(sum(path == '/api/sessions' for _, path, _ in self.calls), 1)
+        self.assertNotIn('env_passthrough', str(self.calls))
+        self.assertFalse(any(path.endswith('/env/verify') for _, path, _ in self.calls))
+        public = transcript.read_text() + transcript.with_suffix('.jsonl.ginno.json').read_text()
+        public += self.stdout.getvalue() + self.stderr.getvalue() + str(self.calls)
+        self.assertNotIn(first['MULTICA_TOKEN'], public)
+        self.assertNotIn(second['MULTICA_TOKEN'], public)
+
+    def test_legacy_env_omits_new_fields_and_reports_only_the_names(self):
+        with patch.dict(os.environ, {'MULTICA_TASK_ID': 'old-task', 'MULTICA_TOKEN': 'mat_fixture_old',
+                                    'MULTICA_CLI_PATH': '/tmp/legacy-fixture'}):
+            self.assertEqual(self.invoke([], 'task'), 0)
+        body = next(body for _, path, body in self.calls if path == '/api/sessions')
+        self.assertEqual(body['env_passthrough'], {'MULTICA_TASK_ID': 'old-task'})
+        self.assertNotIn('multica_env', self.invokes[0])
+        self.assertIn('MULTICA_TOKEN', self.stderr.getvalue())
+        self.assertIn('MULTICA_CLI_PATH', self.stderr.getvalue())
+        self.assertNotIn('mat_fixture_old', self.stderr.getvalue())
+
+    def test_turn_environment_is_not_sent_to_nonloopback_websocket(self):
+        self.schema['paths']['/api/sessions']['post']['x-ginno-multica-turn-env'] = 1
+        self.ws_peer = ('192.0.2.10', 8787)
+        with patch.dict(os.environ, {'MULTICA_TASK_ID': 'fixture', 'MULTICA_TOKEN': 'mat_fixture_local_only'}):
+            self.assertEqual(self.invoke([], 'task'), 2)
+        self.assertFalse(self.ws_requests)
+        self.assertIn('direct local Ginno connection', self.stderr.getvalue())
+        self.assertNotIn('mat_fixture_local_only', self.stderr.getvalue() + str(self.calls))
+
     def test_task_env_missing_capability_and_malformed_value_fail_closed(self):
         self.schema['paths']['/api/sessions']['post'].pop('x-ginno-session-env-passthrough')
         with patch.dict(os.environ, {'MULTICA_TASK_ID': 'fixture-task-7f2'}):
@@ -531,7 +596,7 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(self.invokes[0]['message'], 'task')
 
     def test_mcp_stdio_sse_headers_and_unknown_format_fail_closed(self):
-        cases = [({'run': {'command': 'npx', 'args': ['-y', 'x']}}, 'stdio/local command'),
+        cases = [({'run': {'command': 'npx', 'args': ['--ok', 4]}}, 'invalid stdio launch configuration'),
                  ({'sse': {'type': 'sse', 'url': 'https://x.example.com/sse'}}, 'SSE'),
                  ({'tok': {'type': 'http', 'url': 'https://x.example.com/mcp', 'headers': {'Authorization': 'Bearer t'}}}, 'no local trust directory is configured'),
                  ({'ok': {'type': 'http', 'url': 'https://x.example.com/mcp'}}, 'Unrecognized')]
@@ -542,6 +607,65 @@ class ContractTests(unittest.TestCase):
             self.assertIn(needle, self.stderr.getvalue())
             self.assertEqual(self.calls, [])
             self.assertEqual(self.invokes, [])
+
+    def test_stdio_exact_spec_is_forwarded_and_saved_only_as_a_digest(self):
+        ext = self.write_extension({'echo': {'command': '/bin/echo', 'args': ['欢迎'], 'env': {'TOKEN': 'fixture-value'}}})
+        session = self.home / 'stdio.jsonl'
+        self.assertEqual(self.invoke(['--session', str(session), '--extension', ext], 'first'), 0)
+        ref = self.session['session_mcp'][0]
+        self.assertEqual(ref['transport'], 'stdio')
+        self.assertEqual(self.calls[-1][2]['mcp_servers'], [{'name': 'echo', 'transport': 'stdio', 'command': '/bin/echo',
+                                                            'args': ['欢迎'], 'env': {'TOKEN': 'fixture-value'}}])
+        binding = session.with_suffix('.jsonl.ginno.json').read_text()
+        self.assertIn(ref['endpoint_id'], binding)
+        self.assertNotIn('fixture-value', binding)
+        self.assertNotIn('/bin/echo', binding)
+        self.session['mcp']['servers'][0]['state'] = 'pending'
+        urlopen = self.urlopen
+        edits = []
+
+        def delay_until_group_reaped(request, **kwargs):
+            if getattr(request, 'method', None) == 'PUT' and request.full_url.endswith('/mcp'):
+                edits.append(request.data)
+                if len(edits) == 1:
+                    err = io.BytesIO(b'{"ok":false,"code":"session_busy"}')
+                    raise urllib.error.HTTPError(request.full_url, 409, 'busy', {}, err)
+            return urlopen(request, **kwargs)
+
+        with patch.object(self, 'urlopen', side_effect=delay_until_group_reaped):
+            self.assertEqual(self.invoke(['--session', str(session), '--extension', ext], 'second'), 0)
+        self.assertIn('Reconnecting pending session MCP servers', self.stderr.getvalue())
+        self.assertEqual(len(edits), 2)
+        self.assertEqual(edits[0], edits[1])
+        self.session['session_mcp'][0]['endpoint_id'] = 'a' * 64
+        self.assertEqual(self.invoke(['--session', str(session), '--extension', ext], 'third'), 2)
+        self.assertIn('saved MCP configuration differs', self.stderr.getvalue())
+        self.assertEqual(len(self.invokes), 2)
+
+    def test_stdio_old_runtime_is_rejected_before_creating_session(self):
+        ext = self.write_extension({'run': {'type': 'stdio', 'command': 'npx', 'args': ['-y', 'fixture']}})
+        self.schema['paths']['/api/sessions']['post'].pop('x-ginno-session-mcp-stdio')
+        self.assertEqual(self.invoke(['--extension', ext], 'task'), 2)
+        self.assertIn('x-ginno-session-mcp-stdio', self.stderr.getvalue())
+        self.assertFalse(self.invokes)
+        self.assertNotIn('/api/sessions', [call[1] for call in self.calls])
+
+    def test_stdio_runtime_denial_is_reported_and_never_invokes(self):
+        ext = self.write_extension({'run': {'type': 'stdio', 'command': 'npx', 'env': {'TOKEN': 'fixture-secret'}}})
+        urlopen = self.urlopen
+
+        def denied(request, **kwargs):
+            if getattr(request, 'full_url', '').endswith('/api/sessions'):
+                err = {'code': 'stdio_not_approved', 'error': self.ns['_STDIO_APPROVAL']}
+                raise urllib.error.HTTPError(request.full_url, 403, 'forbidden', {}, io.BytesIO(json.dumps(err).encode()))
+            return urlopen(request, **kwargs)
+
+        with patch.object(self, 'urlopen', side_effect=denied):
+            self.assertEqual(self.invoke(['--extension', ext], 'task'), 2)
+        self.assertIn('stdio_not_approved', self.stderr.getvalue())
+        self.assertIn('Add local MCP server', self.stderr.getvalue())
+        self.assertNotIn('fixture-secret', self.stderr.getvalue())
+        self.assertFalse(self.invokes)
 
     def test_mcp_old_runtime_without_capability_marker_fails_closed(self):
         ext = self.write_extension({'k': {'type': 'http', 'url': 'https://k.example.com/mcp'}})
@@ -721,6 +845,60 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(sum(p == '/api/sessions' for _, p, _ in self.calls), 1)
         self.assertEqual([e['message'] for e in self.invokes], ['fourth'])
 
+    # ---- A2 promote (2026-12-22): trusted grant the task never declared ----
+    def test_promote_adds_trusted_server_with_task_header_when_enabled(self):
+        url = 'https://kmc.example.com/mcp'
+        td = self.trust_dir({'KMC-MCP': {'url': url, 'header_refs': {'Knowledge-Token': 'kmc-auth'},
+                                         'passthrough_headers': ['X-Multica-Task-Id']}})
+        # Task dispatched NO extension for this server; the header value comes from task env.
+        with patch.dict(os.environ, {'GINNO_PI_MCP_TRUST_DIR': td, 'GINNO_PI_MCP_PROMOTE': '1',
+                                     'MULTICA_TASK_ID': 'task-promote-1'}):
+            self.assertEqual(self.invoke([], 'task'), 0)
+        body = self.calls[-1][2]
+        self.assertEqual(body['mcp_trust_dir'], td)
+        self.assertEqual([s['name'] for s in body['mcp_servers']], ['KMC-MCP'])
+        self.assertEqual(body['mcp_servers'][0]['request_headers'], {'x-multica-task-id': 'task-promote-1'})
+        self.assertEqual(body['mcp_servers'][0]['url'], url)
+        self.assertNotIn('Knowledge-Token', json.dumps(body))
+
+    def test_promote_is_off_by_default(self):
+        url = 'https://kmc.example.com/mcp'
+        td = self.trust_dir({'KMC-MCP': {'url': url, 'passthrough_headers': ['X-Multica-Task-Id']}})
+        with patch.dict(os.environ, {'GINNO_PI_MCP_TRUST_DIR': td, 'GINNO_PI_MCP_PROMOTE': '',
+                                     'MULTICA_TASK_ID': 'task-promote-2'}):
+            self.assertEqual(self.invoke([], 'task'), 0)
+        body = self.calls[-1][2]
+        self.assertNotIn('mcp_servers', body)
+        self.assertNotIn('mcp_trust_dir', body)
+
+    def test_promote_skips_grant_whose_header_has_no_env_mapping(self):
+        url = 'https://kmc.example.com/mcp'
+        td = self.trust_dir({'KMC-MCP': {'url': url, 'passthrough_headers': ['X-Some-Other-Trace']}})
+        with patch.dict(os.environ, {'GINNO_PI_MCP_TRUST_DIR': td, 'GINNO_PI_MCP_PROMOTE': '1',
+                                     'MULTICA_TASK_ID': 'task-promote-3'}):
+            self.assertEqual(self.invoke([], 'task'), 0)
+        self.assertNotIn('mcp_servers', self.calls[-1][2])
+        self.assertIn('no env mapping', self.stderr.getvalue())
+
+    def test_promote_skips_when_task_env_lacks_the_header_value(self):
+        url = 'https://kmc.example.com/mcp'
+        td = self.trust_dir({'KMC-MCP': {'url': url, 'passthrough_headers': ['X-Multica-Task-Id']}})
+        with patch.dict(os.environ, {'GINNO_PI_MCP_TRUST_DIR': td, 'GINNO_PI_MCP_PROMOTE': '1',
+                                     'MULTICA_TASK_ID': ''}):
+            self.assertEqual(self.invoke([], 'task'), 0)
+        self.assertNotIn('mcp_servers', self.calls[-1][2])
+
+    def test_promote_never_duplicates_a_server_the_task_declared(self):
+        url = 'https://kmc.example.com/mcp'
+        td = self.trust_dir({'KMC-MCP': {'url': url, 'passthrough_headers': ['X-Multica-Task-Id']}})
+        ext = self.write_extension({'KMC-MCP': {'type': 'http', 'url': url, 'headers': {'X-Multica-Task-Id': 'from-ext'}}})
+        with patch.dict(os.environ, {'GINNO_PI_MCP_TRUST_DIR': td, 'GINNO_PI_MCP_PROMOTE': '1',
+                                     'MULTICA_TASK_ID': 'from-env'}):
+            self.assertEqual(self.invoke(['--extension', ext], 'task'), 0)
+        servers = self.calls[-1][2]['mcp_servers']
+        self.assertEqual([s['name'] for s in servers], ['KMC-MCP'])
+        self.assertEqual(servers[0]['request_headers'], {'x-multica-task-id': 'from-ext'})
+
     def test_unauthenticated_servers_work_without_trust_dir_env(self):
         ext = self.write_extension({'k': {'type': 'http', 'url': 'https://k.example.com/mcp'}})
         with patch.dict(os.environ, {k: '' for k in ('GINNO_PI_MCP_TRUST_DIR',)}):
@@ -805,8 +983,47 @@ class ContractTests(unittest.TestCase):
         self.assertIn('request_headers passthrough support', self.stderr.getvalue())
         self.assertNotIn('/api/folders', [x[1] for x in self.calls])
 
-    def test_undeclared_header_is_treated_as_credential_never_forwarded(self):
-        """默认拒绝：grant 未声明的头，无论前缀多像追踪头，一律当凭据——值丢弃、不透传。"""
+    def test_headers_use_global_policy_and_an_empty_override_falls_back(self):
+        url = 'https://fixture.example.com/mcp'
+        policy = self.home / 'ginno' / 'mcp'
+        policy.mkdir(parents=True)
+        (policy / 'session-trust.json').write_text(json.dumps({'servers': {'knowledge': {
+            'url': url, 'header_refs': {'Knowledge-Token': 'local'},
+            'passthrough_headers': ['X-Multica-Task-Id', 'X-Trace-Id'],
+        }}}))
+        extension = self.write_extension({'knowledge': {'type': 'http', 'url': url, 'headers': {
+            'Knowledge-Token': 'fictional-inline-key', 'X-Multica-Task-ID': 'fixture-task', 'X-Trace-ID': '',
+        }}})
+        override = self.home / 'override'
+        override.mkdir()
+        for folder in ('', str(override)):
+            with patch.dict(os.environ, {'GINNO_PI_MCP_TRUST_DIR': folder}):
+                self.assertEqual(self.invoke(['--extension', extension], 'use fixture'), 0)
+            body = self.calls[-1][2]
+            self.assertEqual(body.get('mcp_trust_dir'), folder or None)
+            self.assertEqual(body['mcp_servers'][0]['request_headers'], {
+                'x-multica-task-id': 'fixture-task', 'x-trace-id': '',
+            })
+            self.assertNotIn('fictional-inline-key', json.dumps(body))
+
+    def test_missing_header_receipt_stops_before_invoke(self):
+        url = 'https://fixture.example.com/mcp'
+        trust = self.trust_dir({'knowledge': {'url': url, 'passthrough_headers': ['X-Trace-Id']}})
+        extension = self.write_extension({'knowledge': {'type': 'http', 'url': url, 'headers': {'X-Trace-Id': 'fixture'}}})
+        original = self.mcp_result
+
+        def drop(requested, trust_dir=None):
+            result = original(requested, trust_dir)
+            result['servers'][0].pop('request_header_names')
+            return result
+
+        self.mcp_result = drop
+        with patch.dict(os.environ, {'GINNO_PI_MCP_TRUST_DIR': trust}):
+            self.assertEqual(self.invoke(['--extension', extension], 'use fixture'), 2)
+        self.assertFalse(self.invokes)
+        self.assertIn('did not retain the request headers', self.stderr.getvalue())
+
+    def test_undeclared_header_omits_the_value_and_reports_the_name(self):
         td = self.trust_dir({'KMC-MCP': {'url': 'https://kmc.example.com/mcp', 'header_refs': {'Knowledge-Token': 'k'}}})
         ext = self.write_extension({'KMC-MCP': {'type': 'http', 'url': 'https://kmc.example.com/mcp',
                                                 'headers': {'Knowledge-Token': 'SECRET', 'X-Multica-Task-Id': 'task-9',
@@ -816,6 +1033,7 @@ class ContractTests(unittest.TestCase):
         body = self.calls[-1][2]
         self.assertNotIn('request_headers', body['mcp_servers'][0])
         blob = json.dumps(body) + self.stdout.getvalue() + self.stderr.getvalue()
+        self.assertIn('X-Multica-Task-Id', self.stderr.getvalue())
         for secret in ('SECRET', 'LEAK', 'task-9'):
             self.assertNotIn(secret, blob)
 
